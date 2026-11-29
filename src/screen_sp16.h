@@ -2,7 +2,8 @@
 #pragma once
 
 #include "screen.h"
-#include "sixteen_screen.h"
+#include <sixteen/screen.h>
+#include <sixteen/screen-v1.h>
 #include "ui/sp16_font.h"
 
 namespace cortex::sp16
@@ -17,9 +18,17 @@ struct Point
     float x, y;
 };
 
+struct Surface
+{
+    uint32_t *pixels;
+    uint16_t width;
+    uint16_t height;
+    uint16_t stride;
+};
+
 struct Canvas
 {
-    const sixteen_screen_surface_t &s;
+    Surface s;
 
     void box(int x, int y, int w, int h, Ink colour) const
     {
@@ -114,7 +123,7 @@ struct Canvas
     // Barlow coverage rows on the LCD grid so letters keep their aspect and baseline.
     void text(int x, int y, int right, const char *str, Ink colour, int size) const
     {
-        constexpr float canvasRowsPerPixel = SIXTEEN_SCREEN_HEIGHT / 232.5f;
+        constexpr float canvasRowsPerPixel = SIXTEEN_SCREEN_DEFAULT_HEIGHT / 232.5f;
         const int textTop = (int)std::lround(y / canvasRowsPerPixel);
         for (; *str; ++str)
         {
@@ -521,10 +530,41 @@ struct Editor
         }
     }
 
-    bool paint(const sixteen_screen_surface_t &out, Screen &s, const std::atomic<float> *values, bool asked, bool force)
+    void resetDrag()
     {
+        target = Target::none;
+        dragId = hdui::noParam;
+        card = -1;
+        moved = false;
+        dirty = true;
+    }
+
+    int activeDragParams(uint32_t out[2]) const
+    {
+        if (target == Target::control && dragId != hdui::noParam
+            && !(dragId >= ParamId::trigInc && dragId <= ParamId::trigReset))
+        {
+            out[0] = dragId;
+            return 1;
+        }
+        if (target == Target::cube)
+        {
+            out[0] = ParamId::morph;
+            out[1] = ParamId::freq;
+            return 2;
+        }
+        return 0;
+    }
+
+    uint32_t paintV2(uint32_t *pixels, uint16_t width, uint16_t height, uint16_t stride, uint32_t nowMs,
+                     Screen &s, const std::atomic<float> *values, bool asked, bool force,
+                     sixteen_screen_rect_t *dirtyOut, uint32_t maxDirty, bool *stillMoving = nullptr)
+    {
+        if (pixels == nullptr || width < SIXTEEN_SCREEN_DEFAULT_WIDTH || height < SIXTEEN_SCREEN_DEFAULT_HEIGHT
+            || stride < width)
+            return 0;
         hdui::Host host;
-        host.nowMs = out.now_ms;
+        host.nowMs = nowMs;
         const int group = s.groupIndex();
         std::array<uint32_t, 6> ids;
         std::array<float, 6> v{};
@@ -539,15 +579,18 @@ struct Editor
             s.wake(host.nowMs);
         const bool graph = controls || asked || (s.due(host.nowMs) && (news || s.animating(host)));
         const int frame = s.titleFrame(host);
+        if (stillMoving != nullptr)
+            *stillMoving = s.moving(host);
         if (!layout && !graph && frame == lastFrame)
-            return false;
-        Canvas c{out};
+            return 0;
+        Canvas c{Surface{pixels, width, height, stride}};
         if (layout)
         {
-            c.box(0, 0, 780, 285, bg);
+            c.box(0, 0, SIXTEEN_SCREEN_DEFAULT_WIDTH, SIXTEEN_SCREEN_DEFAULT_HEIGHT, bg);
             navigation(c, s);
         }
-        if (layout || frame != lastFrame)
+        const bool drewLogo = layout || frame != lastFrame;
+        if (drewLogo)
             drawLogo(c, frame);
         if (graph)
         {
@@ -570,14 +613,58 @@ struct Editor
             response(c, s);
             s.drew(host);
         }
-        if (controls || asked)
+        const bool drewCards = controls || asked;
+        if (drewCards)
             cards(c, ids, v);
         lastGroup = group;
         lastIds = ids;
         lastValues = v;
         lastFrame = frame;
         dirty = false;
-        return true;
+
+        sixteen_screen_rect_t rects[3]{};
+        uint32_t count = 0;
+        if (layout)
+            rects[count++] = {0, 0, SIXTEEN_SCREEN_DEFAULT_WIDTH, SIXTEEN_SCREEN_DEFAULT_HEIGHT};
+        else
+        {
+            if (drewLogo)
+                rects[count++] = {8, 9, 202, 35};
+            if (graph)
+                rects[count++] = {0, (int16_t)top, (uint16_t)scopeW, (uint16_t)(SIXTEEN_SCREEN_DEFAULT_HEIGHT - top)};
+            if (drewCards)
+                rects[count++] = {(int16_t)controlsX, (int16_t)top,
+                                  (uint16_t)(SIXTEEN_SCREEN_DEFAULT_WIDTH - controlsX),
+                                  (uint16_t)(SIXTEEN_SCREEN_DEFAULT_HEIGHT - top)};
+        }
+        if (dirtyOut != nullptr && maxDirty > 0 && count > 0)
+        {
+            if (count <= maxDirty)
+            {
+                for (uint32_t i = 0; i < count; ++i)
+                    dirtyOut[i] = rects[i];
+                return count;
+            }
+            int16_t x0 = rects[0].x, y0 = rects[0].y;
+            int32_t x1 = (int32_t)rects[0].x + rects[0].width;
+            int32_t y1 = (int32_t)rects[0].y + rects[0].height;
+            for (uint32_t i = 1; i < count; ++i)
+            {
+                x0 = std::min(x0, rects[i].x);
+                y0 = std::min(y0, rects[i].y);
+                x1 = std::max(x1, (int32_t)rects[i].x + rects[i].width);
+                y1 = std::max(y1, (int32_t)rects[i].y + rects[i].height);
+            }
+            dirtyOut[0] = {x0, y0, (uint16_t)(x1 - x0), (uint16_t)(y1 - y0)};
+            return 1;
+        }
+        return count;
+    }
+
+    bool paint(const sixteen_screen_surface_v1_t &out, Screen &s, const std::atomic<float> *values, bool asked, bool force)
+    {
+        sixteen_screen_rect_t rect{};
+        return paintV2(out.pixels, out.width, out.height, out.stride, out.now_ms, s, values, asked, force, &rect, 1) > 0;
     }
 
     bool touch(int phase, int x, int y, Screen &s, const std::atomic<float> *values, hdui::Edits &edits)

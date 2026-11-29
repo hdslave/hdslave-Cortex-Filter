@@ -90,6 +90,13 @@ The sound is otherwise 0.3.3's to the bit.
 **Version 0.3.5** adds the SP-16 build and its editor below, on 0.3.4's engine, so one version runs on both
 instruments. On the MPC the page and the sound are unchanged: every fingerprint hash holds.
 
+**Version 0.3.6** brings the SP-16 build up to `sp16plugins` 0.2: `org.sixteen.screen/2` with dirty rectangles and
+coalesced `request_redraw` (while keeping `org.sixteen.screen/1` for older hosts), `clap.remote-controls` with all 12
+six-encoder pages and `suggest_page` on tab or list-bank switches, optional `clap.timer-support` (40 ms while awake),
+and paired `GESTURE_BEGIN` / `PARAM_VALUE` / `GESTURE_END` output events for single-parameter card drags and
+dual-parameter cube drags. The engine, presets, parameters, saved state and MPC page are untouched (every fingerprint
+hash holds).
+
 ## hdslave plug-in license
 
 You may use these plug-ins to make, perform, record and sell music, including paid client work, without royalties or credit to hdslave. You may share complete, unchanged official releases for free with their notices intact. Selling the software, including it in a paid product or subscription, or distributing a modified version requires prior written permission from hdslave. Third-party components keep their own licenses. [Full plug-in license](LICENSE.txt).
@@ -100,7 +107,7 @@ Choose **Plugin** in an FX1, FX2, Send or Master slot and select **Cortex Filter
 
 The Linux desktop test build is `build/CortexFilter.clap` from `./build.sh`. With the freesp16 ARM toolchain, `make sp16` produces `build/sp16/CortexFilter.clap` for the SP-16 Plugins directory. Both use the same CLAP ID and project state. The editor uses Barlow on its touch controls, licensed under the SIL Open Font License in `licenses/OFL-barlow.txt`.
 
-The download is `hdslave-Cortex-Filter-freesp16-0.3.5.zip` in [release 0.3.5](https://github.com/hdslave/hdslave-Cortex-Filter/releases/tag/v0.3.5). Unzip it at the root of the USB stick the app starts from: `CortexFilter.clap` then sits in `Plugins/`, the plug-in folder every app on the stick shares (builds made before 2026-11-28 read `freesp16-data/freesp16/Plugins/` instead). The object is ARMv7-A, softfp, glibc 2.13, and it needs only `libm` and `libc`. The host tests, the editor's included, pass on it under qemu-arm as a Cortex-A9 (`make sp16-test` in freesp16's toolchain image `sp16-toolchain:gcc11-egl`). It has not been run on a unit yet.
+The download is `hdslave-Cortex-Filter-freesp16-0.3.6.zip` in [release 0.3.6](https://github.com/hdslave/hdslave-Cortex-Filter/releases/tag/v0.3.6). Unzip it at the root of the USB stick the app starts from: `CortexFilter.clap` then sits in `Plugins/`, the plug-in folder every app on the stick shares (builds made before 2026-11-28 read `freesp16-data/freesp16/Plugins/` instead). The object is ARMv7-A, softfp, glibc 2.13, and it needs only `libm` and `libc`. It implements `sp16plugins` 0.2 (`org.sixteen.screen/2` with dirty rectangles and `clap.remote-controls`, keeping `org.sixteen.screen/1` for v1 hosts). The host tests, the editor's included, pass on it under qemu-arm as a Cortex-A9 (`make sp16-test` in freesp16's toolchain image `sp16-toolchain:gcc11-egl`) and `sp16plugins-check --unit` passes with 0 failures and 0 warnings. It has not been run on a unit yet.
 
 ## Signal flow
 
@@ -472,5 +479,6 @@ add it to a track's effects. It needs only libc and libm, glibc 2.35 or newer (t
 - The screen's type: Departure Mono, copyright 2022–2024 Helena Zhang, SIL Open Font License 1.1
   (`licenses/OFL-departure-mono.txt`); its glyphs are rasterized into `src/ui/font.h`.
 - The screen extension's header, `src/melodee_screen.h`, is from Melodee by Kerem Kiliç (Ellic Studio), MIT.
+- The SP-16 screen extension headers (`third_party/sp16plugins/sixteen/screen.h` and `screen-v1.h`) are from `sp16plugins`, MIT (`licenses/MIT-freesp16-sdk.txt`).
 - CLAP headers: MIT license, `third_party/clap/LICENSE`.
 - The vowel formants are the standard published tenor values (five formants' frequency, level and bandwidth).

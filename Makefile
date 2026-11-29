@@ -11,14 +11,14 @@ WARN := -Wall -Wextra -Werror
 # The MPC's cores. -ffp-contract=fast lets the compiler fuse multiply-adds; nothing here relies on IEEE errno,
 # traps or exceptions.
 OPT := -O3 -mcpu=cortex-a55 -ffp-contract=fast -fno-math-errno -fno-trapping-math
-CXXFLAGS := -std=c++17 $(OPT) $(WARN) -fno-exceptions -fno-rtti -fvisibility=hidden -fPIC -Ithird_party/clap/include -Isrc
+CXXFLAGS := -std=c++17 $(OPT) $(WARN) -fno-exceptions -fno-rtti -fvisibility=hidden -fPIC -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc
 # Only clap_entry is exported; libstdc++ and libgcc are linked in so the MPC needs nothing beyond libc and libm. -s
 # leaves out the symbol table (the code is the same; the exported clap_entry stays).
 LDFLAGS := -shared -s -static-libgcc -static-libstdc++ -Wl,--gc-sections -Wl,-z,now -Wl,-O1 -Wl,--version-script=src/exports.map
 
 SOURCES := src/cortex.cpp
-HEADERS := $(wildcard src/*.h src/ui/*.h)
-TESTFLAGS := -std=c++17 -O2 $(WARN) -Ithird_party/clap/include
+HEADERS := $(wildcard src/*.h src/ui/*.h third_party/sp16plugins/sixteen/*.h)
+TESTFLAGS := -std=c++17 -O2 $(WARN) -Ithird_party/clap/include -Ithird_party/sp16plugins
 
 .PHONY: all test bench clean fingerprint-update sanitize
 all: $(OUT)/CortexFilter.clap
@@ -50,7 +50,7 @@ fingerprint-update: $(OUT)/CortexFilter.clap $(OUT)/fingerprint
 
 $(OUT)/bench: tests/bench.cpp tests/signal.h $(SOURCES) $(HEADERS) Makefile
 	@mkdir -p $(OUT)
-	$(CXX) -std=c++17 $(OPT) $(WARN) -g -Ithird_party/clap/include -Isrc tests/bench.cpp -o $@
+	$(CXX) -std=c++17 $(OPT) $(WARN) -g -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc tests/bench.cpp -o $@
 
 bench: $(OUT)/bench
 
@@ -62,8 +62,8 @@ SAN := -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-fr
 sanitize:
 	@mkdir -p $(OUT)/asan
 	$(CXX) $(subst -O3,-O1,$(CXXFLAGS)) $(SAN) $(SOURCES) -shared -Wl,--version-script=src/exports.map -o $(OUT)/asan/CortexFilter.clap
-	$(CXX) -std=c++17 -O1 $(SAN) -Ithird_party/clap/include tests/host.cpp -ldl -o $(OUT)/asan/host
-	$(CXX) -std=c++17 $(subst -O3,-O1,$(OPT)) $(WARN) $(SAN) -Ithird_party/clap/include -Isrc tests/engine.cpp -o $(OUT)/asan/engine-test
+	$(CXX) -std=c++17 -O1 $(SAN) -Ithird_party/clap/include -Ithird_party/sp16plugins tests/host.cpp -ldl -o $(OUT)/asan/host
+	$(CXX) -std=c++17 $(subst -O3,-O1,$(OPT)) $(WARN) $(SAN) -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc tests/engine.cpp -o $(OUT)/asan/engine-test
 	$(CXX) -std=c++17 -O1 $(SAN) -Ithird_party/clap/include tests/fingerprint.cpp -ldl -o $(OUT)/asan/fingerprint
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 $(OUT)/asan/engine-test
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 $(OUT)/asan/host $(OUT)/asan/CortexFilter.clap $(OUT)/asan

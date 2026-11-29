@@ -193,6 +193,69 @@ public:
         }
     }
 
+    // Standard clap.remote-controls pages (SPEC 6.2): 12 six-encoder pages mirroring sixKnobs across all 8 tabs.
+    static constexpr uint32_t remotePageCount = 12;
+
+    static bool remotePageInfo (uint32_t index, uint32_t ids[6], const char*& name)
+    {
+        using namespace ParamId;
+        if (index >= remotePageCount || ids == nullptr)
+            return false;
+        std::fill_n (ids, 6, hdui::noParam);
+        auto fillFields = [&] (const hdui::Field* fields, int count, int start) {
+            for (int i = 0; i < 6 && start + i < count; ++i)
+            {
+                const auto id = fields[start + i].id;
+                if (paramIndex (id) >= 0)
+                    ids[i] = id;
+            }
+        };
+        switch (index)
+        {
+            case 0:
+            {
+                static constexpr uint32_t p[6] = { morph, freq, transform, emphasis, filter, glide };
+                std::copy_n (p, 6, ids);
+                name = "CUBE";
+                return true;
+            }
+            case 1: fillFields (filterRows, filterCount, 0); name = "FILTER 1/3"; return true;
+            case 2: fillFields (filterRows, filterCount, 6); name = "FILTER 2/3"; return true;
+            case 3: fillFields (filterRows, filterCount, 12); name = "FILTER 3/3"; return true;
+            case 4:
+            {
+                static constexpr uint32_t p[6] = { sequence, incClock, decClock, resetClock, envTrigger, trigLevel };
+                std::copy_n (p, 6, ids);
+                name = "SEQ";
+                return true;
+            }
+            case 5: fillFields (trig, 9, 0); name = "TRIG 1/2"; return true;
+            case 6: fillFields (trig, 9, 6); name = "TRIG 2/2"; return true;
+            case 7: fillFields (knobsRows, 5, 0); name = "KNOBS"; return true;
+            case 8: fillFields (lfo, 7, 0); name = "LFO 1/2"; return true;
+            case 9: fillFields (lfo, 7, 6); name = "LFO 2/2"; return true;
+            case 10: fillFields (envelope, 6, 0); name = "ENV"; return true;
+            case 11: fillFields (out, 4, 0); name = "OUT"; return true;
+            default: return false;
+        }
+    }
+
+    uint32_t currentRemotePageId() const
+    {
+        switch (current)
+        {
+            case 0: return 0; // CUBE
+            case 1: return 1u + (uint32_t) std::min (cursor[1] / 6, 2); // FILTER 1/3..3/3
+            case 2: return 4; // SEQ
+            case 3: return 5u + (uint32_t) std::min (cursor[3] / 6, 1); // TRIG 1/2..2/2
+            case 4: return 7; // KNOBS
+            case 5: return 8u + (uint32_t) std::min (cursor[5] / 6, 1); // LFO 1/2..2/2
+            case 6: return 10; // ENV
+            case 7: return 11; // OUT
+            default: return 0;
+        }
+    }
+
     bool inFxChain = false; // the chain strip shows a single response, independent of the full page’s TIME/MORPH setting
 
     // The graphs move by themselves: sound ran through the filter lately, or MORPH view's landscape is still catching
