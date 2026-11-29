@@ -563,6 +563,15 @@ struct Editor
         if (pixels == nullptr || width < SIXTEEN_SCREEN_DEFAULT_WIDTH || height < SIXTEEN_SCREEN_DEFAULT_HEIGHT
             || stride < width)
             return 0;
+        if (dirtyOut == nullptr || maxDirty == 0)
+        {
+            if (force)
+            {
+                dirty = true;
+                lastGroup = -1;
+            }
+            return 0;
+        }
         hdui::Host host;
         host.nowMs = nowMs;
         const int group = s.groupIndex();

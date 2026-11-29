@@ -1176,6 +1176,8 @@ void spV2Open (const void* plugin, uint16_t, uint16_t)
         if (p.hostTimer->register_timer (p.host, 40u, &id))
             p.screenTimerId = id;
     }
+    if (p.hostRemote != nullptr && p.hostRemote->suggest_page != nullptr)
+        p.hostRemote->suggest_page (p.host, p.screen.currentRemotePageId());
 }
 
 void spV2Close (const void* plugin)
@@ -1251,13 +1253,13 @@ bool spTurnCommon (const void* plugin, int32_t delta, bool suggest)
         return false;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     const uint32_t prevPage = p.screen.currentRemotePageId();
-    const melodee_screen_input_t input { MELODEE_SCREEN_WHEEL, delta, 0 };
-    const bool used = screenInput (plugin, &input);
-    if (used && p.sp16Open.load (std::memory_order_relaxed))
-    {
-        p.sp16Moving.store (true, std::memory_order_relaxed);
-        askRedraw16 (p);
-    }
+    p.inputSeen.store (true, std::memory_order_release);
+    hdui::Edits edits;
+    const uint32_t commandsBefore = p.commands.count();
+    const bool used = p.screen.input (hdui::Key::wheel, delta, false, edits);
+    uint32_t nextIds[2] = { hdui::noParam, hdui::noParam };
+    const int nextCount = p.sp16Editor ? p.sp16Editor->activeDragParams (nextIds) : 0;
+    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore);
     if (suggest)
         suggestSp16Page (p, prevPage);
     return used;
@@ -1269,13 +1271,13 @@ bool spPushCommon (const void* plugin, bool suggest)
         return false;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     const uint32_t prevPage = p.screen.currentRemotePageId();
-    const melodee_screen_input_t input { MELODEE_SCREEN_PUSH, 1, 0 };
-    const bool used = screenInput (plugin, &input);
-    if (used && p.sp16Open.load (std::memory_order_relaxed))
-    {
-        p.sp16Moving.store (true, std::memory_order_relaxed);
-        askRedraw16 (p);
-    }
+    p.inputSeen.store (true, std::memory_order_release);
+    hdui::Edits edits;
+    const uint32_t commandsBefore = p.commands.count();
+    const bool used = p.screen.input (hdui::Key::push, 1, false, edits);
+    uint32_t nextIds[2] = { hdui::noParam, hdui::noParam };
+    const int nextCount = p.sp16Editor ? p.sp16Editor->activeDragParams (nextIds) : 0;
+    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore);
     if (suggest)
         suggestSp16Page (p, prevPage);
     return used;

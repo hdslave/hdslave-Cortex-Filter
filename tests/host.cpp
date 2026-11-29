@@ -1821,8 +1821,10 @@ void testSixteenScreenV2AndRemoteControls ()
 
     const size_t timersBefore = registeredTimers.size();
     const size_t unregBefore = unregisteredTimers.size();
+    suggestedPages.clear();
     v2->on_open (a.plugin, prefW, prefH);
     CHECK (registeredTimers.size() == timersBefore + 1 && registeredTimers.back().second == 40);
+    CHECK (suggestedPages.size() == 1 && suggestedPages.back() == 0);
     const clap_id tid = registeredTimers.back().first;
 
     const int redrawsBefore = redraw16Requests;
@@ -1857,6 +1859,10 @@ void testSixteenScreenV2AndRemoteControls ()
     };
 
     sixteen_screen_rect_t rects[4] = {};
+    // Defensive guard: no dirty-rect room paints nothing and returns 0.
+    CHECK (v2->render (a.plugin, &surf, true, nullptr, 0) == 0);
+    CHECK (std::all_of (pixels.begin(), pixels.end(), [] (uint32_t px) { return px == 0u; }));
+
     uint32_t n = v2->render (a.plugin, &surf, true, rects, 4);
     CHECK (n == 1 && rects[0].x == 0 && rects[0].y == 0 && rects[0].width == prefW && rects[0].height == prefH);
     CHECK (v2->render (a.plugin, &surf, false, rects, 4) == 0);
@@ -1918,6 +1924,17 @@ void testSixteenScreenV2AndRemoteControls ()
     }
     CHECK (morphBeg == 1 && morphEnd == 1 && morphVal >= 1);
     CHECK (freqBeg == 1 && freqEnd == 1 && freqVal >= 1);
+
+    // Reopening syncs the host's encoder strip to a remembered non-zero tab (OUT = page 11),
+    // and selector edits emit paired parameter gestures.
+    v2->on_open (a.plugin, prefW, prefH);
+    CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 218 + 7 * 70 + 30, 24)); // OUT (page 11)
+    v2->touch (a.plugin, SIXTEEN_TOUCH_UP, 218 + 7 * 70 + 30, 24);
+    v2->on_close (a.plugin);
+    suggestedPages.clear();
+    v2->on_open (a.plugin, prefW, prefH);
+    CHECK (suggestedPages.size() == 1 && suggestedPages.back() == 11);
+    v2->on_close (a.plugin);
 }
 
 int main (int argc, char** argv)
