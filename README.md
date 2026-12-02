@@ -1,5 +1,7 @@
 # hdslave Cortex Filter
 
+> **Work in progress.**
+
 **A stereo 3D Z-plane morphing filter cube and filter sequencer as a CLAP effect for the Akai MPC Sample.**
 
 <table>
