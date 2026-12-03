@@ -935,30 +935,9 @@ Stereo bursts (size_t frames, size_t every, float level)
     return s;
 }
 
-// The effect as hdslaveOS runs it, sleeping through silence, against the same effect run every block. It sleeps once
-// it has been quiet for the gate's 10 s, so the rests here are 14 s long (2 s to 16 s), asleep from about 12 s, and
-// what happens in them happens from 13.5 s.
-// - A sequence lets it sleep through a rest: woken by the sound coming back, or for a block by a transport change, it
-//   moves on by the frames it slept (steady_time) to where the song had got to, counting the clocks the song passed,
-//   then hears the block's own transport; so a second after the sound is back it is where it would have been awake
-//   (within 1e-3, as testSequencerGaps: the fades between filters differ until then). In a rest: a Stop and a Play
-//   from the top, a Play, the tempo changed, a locate forward, a loop going round onto its Reset; and with Reset Clock
-//   Off (nothing lining the sequence up again), the song playing on, the loop going round, a locate back and a Stop,
-//   and the loop going round or a Stop after the tempo changed (the loop's ends and the place a Stop holds telling
-//   where the song had got to).
-// - Bypassed (no block for the transport, steady_time counting on; the bypass begun while it sounds, so not a sleep):
-//   the song playing on, and a Stop in the bypass with the bypass ended stopped, land; a locate back in it is not
-//   counted (nothing bears it out), and the sequence is behind, as 0.3.3 would be.
-// - The host as it was (no block for the transport, steady_time standing still asleep): a Stop and a Play in a rest
-//   are missed and the sequence is off. With steady_time standing still but the block for the transport, the sound
-//   is 0.3.3's: with Reset Clock Off, a loop going round, a locate back or a Stop in a rest leave the sequence behind.
-// - The one limit left in a sleep, held here so a change to it shows: the tempo changed and then a locate back, in one
-//   rest: the clocks are counted at the tempo it fell asleep at (nothing tells when the tempo changed).
-// - The LFO runs on through a rest: free, and synced with the song stopped (where it runs on at the tempo).
-// - The envelope follower keeps it awake while it falls and something reads it: Env Trigger re-arms through rests
-//   (each of four hits steps the sequence, not only the first) and Env > Morph starts each hit from where the follower
-//   fell to, to the bit; once the follower is under -100 dB it sleeps again.
-// - With neither in use (a plain filter) it sleeps as before.
+// Compare an idle-gated host with one that processes every block. Running sequencer clocks need
+// the same filter and fade at the first audible frame after silence. Stopped and plain effects can
+// still sleep, and bypass continues to exercise gap recovery.
 void testIdleGate()
 {
     const double rate = 48000.0;
@@ -988,9 +967,9 @@ void testIdleGate()
     auto s = [&] (double seconds) { return (uint64_t) (seconds * (double) second); };
 
     // Vowel Walk (a sequence on 1/8 clocks, reset every 2 bars) on a phrase with a rest from 2 s to 16 s, compared from
-    // 17 s.
+    // the first sample of the resumed phrase.
     const Stereo phrase = silenceFrom (loop (rate, 20.0), 2 * second, 16 * second);
-    const size_t after = 17 * second;
+    const size_t resumed = 16 * second;
     auto vowelWalk = [] (Instance& a) { CHECK (a.loadPreset ("vowel-walk")); };
     auto stopPlay = [&] (uint64_t at) -> SongAt {
         if (at < s (14.0)) return { true, beatsFrom (0.0, 0, at) }; // from the top: beat 28 at 14 s
@@ -999,10 +978,9 @@ void testIdleGate()
     };
     {
         int skipped = 0;
-        CHECK (compare ("a Stop and a Play from the top in a rest", vowelWalk, phrase, stopPlay, skipped, after, 1e-3f) < 1e-3f);
-        CHECK (skipped > 0);
-        skipped = 0; // the host as it was: no block for the transport, steady_time standing still asleep
-        CHECK (compare ("the same without the host's wake", vowelWalk, phrase, stopPlay, skipped, after, 1.0f, false, false) > 1e-2f);
+        CHECK (compare ("a Stop and a Play from the top in a rest", vowelWalk, phrase, stopPlay, skipped, resumed, 1e-3f) < 1e-3f);
+        CHECK (skipped == 0);
+        CHECK (compare ("the same without the host's transport wake", vowelWalk, phrase, stopPlay, skipped, resumed, 0.0f, false, false) == 0.0f);
     }
     {
         int skipped = 0;
@@ -1020,8 +998,8 @@ void testIdleGate()
             if (at < s (13.5)) return { true, beatsFrom (0.0, 0, at) };
             return { true, beatsFrom (27.0, s (13.5), at, 90.0), 90.0 }; // 90 bpm from 13.5 s (beat 27), no jump
         };
-        CHECK (compare ("the tempo changed in a rest", vowelWalk, phrase, song, skipped, after, 1e-3f) < 1e-3f);
-        CHECK (skipped > 0);
+        CHECK (compare ("the tempo changed in a rest", vowelWalk, phrase, song, skipped, resumed, 1e-3f) < 1e-3f);
+        CHECK (skipped == 0);
     }
     {
         int skipped = 0;
@@ -1029,15 +1007,15 @@ void testIdleGate()
             if (at < s (14.5)) return { true, beatsFrom (0.0, 0, at) };
             return { true, beatsFrom (40.0, s (14.5), at) }; // a locate to beat 40 at 14.5 s
         };
-        CHECK (compare ("a locate forward in a rest", vowelWalk, phrase, song, skipped, after, 1e-3f) < 1e-3f);
-        CHECK (skipped > 0);
+        CHECK (compare ("a locate forward in a rest", vowelWalk, phrase, song, skipped, resumed, 1e-3f) < 1e-3f);
+        CHECK (skipped == 0);
     }
     // A loop of the song's first 30 beats, round at 15 s (onto beat 0: a Reset).
     auto loopRound = [&] (uint64_t at) -> SongAt { return { true, std::fmod (beatsFrom (0.0, 0, at), 30.0), 120.0, true, 0.0, 30.0 }; };
     {
         int skipped = 0;
-        CHECK (compare ("a loop round onto its Reset in a rest", vowelWalk, phrase, loopRound, skipped, after, 1e-3f) < 1e-3f);
-        CHECK (skipped > 0);
+        CHECK (compare ("a loop round onto its Reset in a rest", vowelWalk, phrase, loopRound, skipped, resumed, 1e-3f) < 1e-3f);
+        CHECK (skipped == 0);
     }
     // Reset Clock Off, so only the Inc clocks place the sequence: the song playing on through the rest (patterns: the
     // place counts up), the loop going round at 15 s, a locate back to beat 1 at 14.5 s, and a Stop at 14.5 s (the sound
@@ -1064,25 +1042,24 @@ void testIdleGate()
             return { false, 29.25, 90.0 };
         };
         int skipped = 0;
-        CHECK (compare ("the song playing on in a rest, Reset Clock Off", noReset, phrase, playOn, skipped, after, 1e-3f) < 1e-3f);
-        CHECK (skipped > 0);
-        CHECK (compare ("a loop round in a rest, Reset Clock Off", noReset, phrase, loopRound, skipped, after, 1e-3f) < 1e-3f);
-        CHECK (compare ("a locate back in a rest, Reset Clock Off", noReset, phrase, locateBack, skipped, after, 1e-3f) < 1e-3f);
-        CHECK (compare ("a Stop in a rest, Reset Clock Off", noReset, phrase, stopIn, skipped, after, 1e-3f) < 1e-3f);
+        CHECK (compare ("the song playing on in a rest, Reset Clock Off", noReset, phrase, playOn, skipped, resumed, 1e-3f) < 1e-3f);
+        CHECK (skipped == 0);
+        CHECK (compare ("a loop round in a rest, Reset Clock Off", noReset, phrase, loopRound, skipped, resumed, 1e-3f) < 1e-3f);
+        CHECK (compare ("a locate back in a rest, Reset Clock Off", noReset, phrase, locateBack, skipped, resumed, 1e-3f) < 1e-3f);
+        CHECK (compare ("a Stop in a rest, Reset Clock Off", noReset, phrase, stopIn, skipped, resumed, 1e-3f) < 1e-3f);
         CHECK (compare ("the tempo changed, then the loop round, Reset Clock Off", noReset, phrase,
-                        [&] (uint64_t at) { return slower (at, true); }, skipped, after, 1e-3f) < 1e-3f);
-        CHECK (compare ("the tempo changed, then a Stop, Reset Clock Off", noReset, phrase, slowerStop, skipped, after, 1e-3f) < 1e-3f);
-        // The limit left: the same turn with no loop told is a locate back after a tempo change.
-        CHECK (compare ("the tempo changed, then a locate back (the limit)", noReset, phrase,
-                        [&] (uint64_t at) { return slower (at, false); }, skipped, after, 1.0f) > 1e-2f);
-        // A host whose steady_time stands still asleep (but runs the block for the transport): 0.3.3's sound, the
-        // sequence behind after a loop round, a locate back or a Stop, as it was; the song playing on still lands.
-        const bool still = false;
-        CHECK (compare ("the song playing on, steady_time still", noReset, phrase, playOn, skipped, after, 1e-3f, true, still) < 1e-3f);
-        CHECK (compare ("a loop round, steady_time still (0.3.3)", noReset, phrase, loopRound, skipped, after, 1.0f, true, still) > 1e-2f);
-        CHECK (compare ("a locate back, steady_time still (0.3.3)", noReset, phrase, locateBack, skipped, after, 1.0f, true, still) > 1e-2f);
-        CHECK (compare ("a Stop, steady_time still (0.3.3)", noReset, phrase, stopIn, skipped, after, 1.0f, true, still) > 1e-2f);
+                        [&] (uint64_t at) { return slower (at, true); }, skipped, resumed, 1e-3f) < 1e-3f);
+        CHECK (compare ("the tempo changed, then a Stop, Reset Clock Off", noReset, phrase, slowerStop, skipped, resumed, 1e-3f) < 1e-3f);
+        CHECK (compare ("the tempo changed, then a locate back", noReset, phrase,
+                        [&] (uint64_t at) { return slower (at, false); }, skipped, resumed, 0.0f) == 0.0f);
+        CHECK (compare ("a loop round with no transport wake or sleep count", noReset, phrase,
+                        loopRound, skipped, resumed, 0.0f, false, false) == 0.0f);
+        CHECK (compare ("a locate back with no transport wake or sleep count", noReset, phrase,
+                        locateBack, skipped, resumed, 0.0f, false, false) == 0.0f);
+        CHECK (compare ("a Stop with no transport wake or sleep count", noReset, phrase,
+                        stopIn, skipped, resumed, 0.0f, false, false) == 0.0f);
     }
+    const size_t after = 17 * second;
     // Bypassed from 1 s to 8 s, begun while the phrase sounds: the song playing on; a Stop at 3 s (beat 6), the bypass
     // ended stopped; a locate back to beat 1 at 3 s (not counted: the limit, held so a change shows).
     {
@@ -1819,6 +1796,7 @@ void testSixteenScreenV2AndRemoteControls ()
     uint16_t prefW = 0, prefH = 0;
     CHECK (v2->preferred_size (a.plugin, &prefW, &prefH) && prefW == SIXTEEN_SCREEN_DEFAULT_WIDTH && prefH == SIXTEEN_SCREEN_DEFAULT_HEIGHT);
 
+    const int redrawsBefore = redraw16Requests;
     const size_t timersBefore = registeredTimers.size();
     const size_t unregBefore = unregisteredTimers.size();
     suggestedPages.clear();
@@ -1827,7 +1805,7 @@ void testSixteenScreenV2AndRemoteControls ()
     CHECK (suggestedPages.size() == 1 && suggestedPages.back() == 0);
     const clap_id tid = registeredTimers.back().first;
 
-    const int redrawsBefore = redraw16Requests;
+    CHECK (redraw16Requests == redrawsBefore + 1); // opening requests the fresh canvas
     timer->on_timer (a.plugin, tid);
     timer->on_timer (a.plugin, tid);
     CHECK (redraw16Requests == redrawsBefore + 1);

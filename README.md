@@ -111,6 +111,15 @@ The Linux desktop test build is `build/CortexFilter.clap` from `./build.sh`. Wit
 
 The download is `hdslave-Cortex-Filter-freesp16-0.3.7.zip` in [release 0.3.7](https://github.com/hdslave/hdslave-Cortex-Filter/releases/tag/v0.3.7). Unzip it at the root of the USB stick the app starts from: `CortexFilter.clap` then sits in `Plugins/`, the plug-in folder every app on the stick shares (builds made before 2026-11-28 read `freesp16-data/freesp16/Plugins/` instead). The object is ARMv7-A, softfp, glibc 2.13, and it needs only `libm` and `libc`. It implements `sp16plugins` 0.2 (`org.sixteen.screen/2` with dirty rectangles and `clap.remote-controls`, keeping `org.sixteen.screen/1` for v1 hosts). The host tests, the editor's included, pass on it under qemu-arm as a Cortex-A9 (`make sp16-test` in freesp16's toolchain image `sp16-toolchain:gcc11-egl`) and `sp16plugins-check --unit` passes with 0 failures and 0 warnings. It has not been run on a unit yet.
 
+The 0.3.8 source build keeps clocked filter sequences running through quiet passages so the selected filter and fade are ready as soon as input returns.
+
+To create a stick ZIP after building, use a local [sp16plugins checkout](https://github.com/hdslave/sp16plugins).
+The ZIP contains `Plugins/CortexFilter.clap` and `PluginDocs/hdslave Cortex Filter-docs/`.
+
+```sh
+tools/package-sp16.sh /path/to/sp16plugins build/sp16/CortexFilter.clap build/hdslave-Cortex-Filter-freesp16-0.3.8.zip
+```
+
 ## Signal flow
 
 ```

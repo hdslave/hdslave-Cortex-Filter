@@ -465,21 +465,14 @@ public:
     // reader. They never feed the sound, so this cannot move it.
     void bendMetering (bool on) { bendOn = on; }
 
-    // Whether the sound must go on running through silence to stay right; the plug-in then asks the host to run it.
-    // hdslaveOS lets an effect sleep once its input and output have been under -100 dB for half a second (or the tail
-    // it reports, at most 10 s): it is not run at all then. The sequence and the LFO do not keep it awake: on waking,
-    // slept() moves them on by the frames slept, which CLAP's steady_time tells (hdslaveOS from 0.8.3-hdslave.4), to
-    // where the song had got to; hdslaveOS also runs it for the block in which the transport starts, stops or jumps.
-    // On a host whose steady_time stands still asleep, it takes the song's place and tempo from the transport of the
-    // block it wakes in (transport() anchors again on any place but the one its frames lead to) and catches up on the
-    // clocks the song passed playing on (runClocks()); there a loop going round, a locate back or a Stop during a rest
-    // leaves the sequence behind by the clocks the song passed while it slept, until a Reset, a Play or a new sequence.
-    // The envelope follower cannot wait: asleep it stops where it is, so Env Trigger would never re-arm and the next
-    // sound would start the point from there, and it cannot be settled to the bit afterwards (a float falling a
-    // sample at a time, with fused multiply-adds: no closed form gives its roundings, and walking it is unbounded).
-    // While anything reads it, it runs until what it follows (Env Gain taken off) is under the host's own -100 dB;
-    // then the effect sleeps as before.
-    bool keepAwake() const { return envRead() && (env > envRest * envGainNow || envNorm != 0.0f); }
+    // A clocked sequence can switch filters during silence. Keep processing so the selected filter and its
+    // fades are current at the first returning input sample, even if the host has no steady clock.
+    // The follower also needs every frame while its decay can still affect the sound or re-arm a trigger.
+    bool keepAwake() const
+    {
+        return (songPlaying && sequencing() && (clock[0] != 0 || clock[1] != 0 || clock[2] != 0))
+            || (envRead() && (env > envRest * envGainNow || envNorm != 0.0f));
+    }
     static constexpr float envRest = 1e-5f;
 
 private:

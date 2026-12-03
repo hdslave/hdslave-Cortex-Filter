@@ -1178,6 +1178,7 @@ void spV2Open (const void* plugin, uint16_t, uint16_t)
     }
     if (p.hostRemote != nullptr && p.hostRemote->suggest_page != nullptr)
         p.hostRemote->suggest_page (p.host, p.screen.currentRemotePageId());
+    askRedraw16 (p);
 }
 
 void spV2Close (const void* plugin)
