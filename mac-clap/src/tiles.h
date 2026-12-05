@@ -260,7 +260,7 @@ struct TilesAccess
             else
             {
                 const int targetRow = custom_id - 3000;
-                const int len = p.engine.bank().length (p.screen.sequenceNow());
+                const int len = p.bank.length (p.screen.sequenceNow()); // the page's bank (the main thread's)
                 const int top = std::clamp (p.screen.seqCursor - 4, 0, std::max (0, len + 2 - 10));
                 const int picked = std::clamp (top + targetRow, 0, len + 1);
                 p.screen.seqCursor = picked;

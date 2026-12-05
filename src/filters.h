@@ -303,6 +303,26 @@ public:
     // Counts every change, for the page (redraws when it moves).
     uint32_t changes() const { return edits.load (std::memory_order_relaxed); }
 
+    // Everything the sound reads (the filters' settings and whether they are in use, the sequences; not the names)
+    // copied from `from`, as one change. `from` may be written meanwhile on another thread: its writer's count says
+    // whether the copy is whole (cortex.cpp's pluginProcess).
+    void copySound (const Store& from)
+    {
+        for (int s = 1; s <= slotCount; ++s)
+        {
+            for (int f = 0; f < fieldCount; ++f)
+                slots[s].field[f].store (from.slots[s].field[f].load (std::memory_order_relaxed), std::memory_order_relaxed);
+            slots[s].used.store (from.slots[s].used.load (std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        for (int q = 1; q <= sequenceCount; ++q)
+        {
+            for (int i = 0; i < maxSteps; ++i)
+                seqs[q].step[i].store (from.seqs[q].step[i].load (std::memory_order_relaxed), std::memory_order_relaxed);
+            seqs[q].length.store (from.seqs[q].length.load (std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        touch();
+    }
+
 private:
     struct Slot
     {

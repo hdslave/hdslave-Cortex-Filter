@@ -39,11 +39,18 @@ struct Plugin
     // a state is loaded or the page changes one. The engine notices those at the next block.
     std::atomic<float> values[paramCount];
     std::atomic<bool> mainChanged { false };
-    // A load (setAll) writes its values while this count is odd, and makes it even after them. A block takes the values
-    // only from an even count that did not move while it read them: the whole load or none of it, whatever else set
-    // mainChanged. A state's load also sets `settleAt` to its count: a block that takes a newer one than `settleTaken`
-    // (the audio side's) settles (Engine::settle).
+    // The filters and sequences (filters.h) as the page, the host's edit-filter values and a state's load and save
+    // have them. The sound reads its own copy (engine.bank()): the host's edit-filter values go into both at once on
+    // the thread that runs the sound; what the main thread writes reaches it whole, at a block (pluginProcess).
+    Store bank;
+    Store bankCopy; // the audio thread's copy of `bank`, made before it knows whether the main thread wrote meanwhile
+    // The main thread writes values (a load) or the bank (a state's load, the page) while this count is odd, and
+    // makes it even after them (beginMain, endMain). A block takes what the main thread wrote only from an even count
+    // that did not move while it read it: a load's values and bank together, whole, or none of it, whatever else set
+    // mainChanged. `bankChanged` (set while the count is odd) says the bank moved. A state's load also sets `settleAt`
+    // to its count: a block that takes a newer one than `settleTaken` (the audio side's) settles (Engine::settle).
     std::atomic<uint32_t> loadCount { 0 }, settleAt { 0 };
+    std::atomic<bool> bankChanged { false };
     uint32_t settleTaken = 0;
     float applied[paramCount] {};
     Engine engine;
@@ -69,7 +76,7 @@ struct Plugin
     const melodee_screen_host_t* hostScreen = nullptr;
     Feed feed;
     Commands commands;
-    Screen screen { values, feed, engine.bank(), commands };
+    Screen screen { values, feed, bank, commands };
     std::unique_ptr<sp16::Editor> sp16Editor; // allocated only when its surface is opened or drawn
     std::atomic<uint64_t> outgoing { 0 };
     // Lock-free SPSC queue for paired SP-16 touch gestures (main thread produces; audio/flush consumes).
@@ -102,6 +109,7 @@ struct Plugin
         uint8_t steps[sequenceCount + 1][maxSteps];
         int lengths[sequenceCount + 1];
         uint8_t seq[1 + 4096];
+        int slots = 0, sequences = 0; // as many as the state has (up to this version's): those it changes
     } bankLoad;
 };
 
@@ -230,7 +238,7 @@ bool paramsToText (const clap_plugin* plugin, clap_id id, double value, char* te
     if (id == ParamId::filter) // its number and its name: "F07 Bell Tower"
     {
         const int slot = (int) clampParam (paramTable[index], (float) value);
-        std::snprintf (text, size, "F%02d %s", slot, of (plugin).engine.bank().name (slot));
+        std::snprintf (text, size, "F%02d %s", slot, of (plugin).bank.name (slot));
         return true;
     }
     formatParam (paramTable[index], (float) value, text, size);
@@ -256,11 +264,10 @@ int editSlot (const Plugin& p) { return (int) p.values[paramIndex (ParamId::filt
 // the audio thread's: the main thread leaves it, and the next block sees the new values and passes them by.)
 void showFilter (Plugin& p, int slot, bool audio)
 {
-    const Store& bank = p.engine.bank();
     for (int f = 0; f < fieldCount; ++f)
     {
         const int index = paramIndex (fieldParam (f));
-        const float v = bank.field (slot, f);
+        const float v = p.bank.field (slot, f);
         if (p.values[index].load (std::memory_order_relaxed) != v)
         {
             p.values[index].store (v, std::memory_order_relaxed);
@@ -271,17 +278,30 @@ void showFilter (Plugin& p, int slot, bool audio)
     }
 }
 
-// A parameter's new value, on the thread it arrives on: kept, and on the audio thread given to the engine (the main
-// thread's reach it at the next block). An edit filter's field goes into the bank's filter that Filter picks; a new
-// Filter shows its settings in those fields.
-void setValue (Plugin& p, int index, float value, bool audio)
+// Where a value comes from: a block's events (the engine takes it at once); a flush (on the thread that runs the
+// sound, or while none runs: the value is taken at the next block); the page (the main thread, while blocks may run,
+// between beginMain and endMain: a block takes it, and the bank it edited, whole).
+enum class From { block, flush, page };
+
+// A parameter's new value, on the thread it arrives on: kept, and from a block given to the engine (the others reach
+// it at the next block). An edit filter's field goes into the bank's filter that Filter picks (and, but from the page,
+// into the sound's copy at once); a new Filter shows its settings in those fields.
+void setValue (Plugin& p, int index, float value, From from)
 {
     const Param& info = paramTable[index];
+    const bool audio = from == From::block;
     value = clampParam (info, value);
     p.values[index].store (value, std::memory_order_relaxed);
     if (isEditField (info.id))
     {
-        p.engine.bank().setField (editSlot (p), (int) (info.id - ParamId::editCube), value);
+        const int slot = editSlot (p), field = (int) (info.id - ParamId::editCube);
+        p.bank.setField (slot, field, value);
+        if (from != From::page)
+            p.engine.bank().setField (slot, field, value);
+        // A flush runs on the thread that runs the sound, but a host that flushed from another while blocks run would
+        // have its field overwritten by a block's copy of the bank as it was: the next block copies it again.
+        if (from == From::flush)
+            p.bankChanged.store (true, std::memory_order_release);
         if (audio)
             p.applied[index] = value;
         return;
@@ -300,7 +320,7 @@ void handle (Plugin& p, const clap_event_header* e)
     const auto* v = reinterpret_cast<const clap_event_param_value*> (e);
     const int index = paramIndex (v->param_id);
     if (index >= 0)
-        setValue (p, index, (float) v->value, true);
+        setValue (p, index, (float) v->value, From::block);
 }
 
 void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const clap_output_events* out)
@@ -320,7 +340,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
             const int index = paramIndex (v->param_id);
             if (index >= 0)
             {
-                setValue (p, index, (float) v->value, false);
+                setValue (p, index, (float) v->value, From::flush);
                 p.mainChanged.store (true, std::memory_order_release);
                 changed = true;
             }
@@ -370,8 +390,9 @@ bool readAll (const clap_istream* s, void* data, uint64_t size)
 }
 
 // Test builds only (built with HDSLAVE_LOAD_HOOK: tests/host.cpp's for the MPC, mac-clap/tests/load_test.cpp for the
-// desktop): a host offering this extension is called at each step of a load, and runs a block there, as an audio
-// thread may while the main thread loads. The shipped builds have no hook.
+// desktop): a host offering this extension is called at each step of a load (and of a page input), and runs a block
+// there, as an audio thread may while the main thread loads; and in each block at step 100, where it may run a whole
+// load, as a main thread may meanwhile. The shipped builds have no hook.
 #ifdef HDSLAVE_LOAD_HOOK
 struct LoadHook { void (*point) (const clap_host* host, int step); };
 #define LOAD_POINT(p, step) do { const auto* hook_ = (p).host != nullptr ? static_cast<const LoadHook*> ((p).host->get_extension ((p).host, "hdslave.test.load-point")) : nullptr; \
@@ -380,35 +401,103 @@ struct LoadHook { void (*point) (const clap_host* host, int step); };
 #define LOAD_POINT(p, step) do {} while (0)
 #endif
 
-// Every value at once, from the main thread (a state or a preset loaded). The edit filter's fields are not taken
-// from `values`: they show the bank's filter that Filter picks. A state's values land at once (`settle`); a preset's
-// glide in.
-void setAll (Plugin& p, const float* values, bool settle)
+// The main thread starts writing values or the bank (a load, a page input): no block takes any of it until
+// endMain(). Returns the count, even, that it found.
+uint32_t beginMain (Plugin& p)
 {
-    LOAD_POINT (p, 1);
     const uint32_t count = p.loadCount.load (std::memory_order_relaxed);
     p.loadCount.store (count + 1, std::memory_order_relaxed); // odd: being written
-    std::atomic_thread_fence (std::memory_order_release);     // ... before any value is
+    std::atomic_thread_fence (std::memory_order_release);     // ... before anything is
+    return count;
+}
+
+// ... and is done (`bank`: the bank moved too): the next block takes all of it.
+void endMain (Plugin& p, uint32_t count, bool bank)
+{
+    if (bank)
+        p.bankChanged.store (true, std::memory_order_relaxed);
+    p.loadCount.store (count + 2, std::memory_order_release); // even: whole
+}
+
+// Not processing, so no block will take it: the sound takes the bank the main thread changed now.
+void takeBankNow (Plugin& p)
+{
+    if (p.bankChanged.exchange (false, std::memory_order_relaxed))
+        p.engine.bank().copySound (p.bank);
+}
+
+// What a load does to the bank: a preset keeps it; a state brings its own (a version 1 state: the factory's).
+enum class Bank { keep, factory, state };
+
+// A state's filters and sequences, as readBank() left them in `bankLoad`, into the bank (the test hook's step 2
+// partway through).
+void writeBank (Plugin& p, Bank bank)
+{
+    if (bank == Bank::factory)
+    {
+        p.bank.factory();
+        LOAD_POINT (p, 2);
+        return;
+    }
+    const auto& load = p.bankLoad;
+    for (int s = 1; s <= load.slots; ++s)
+    {
+        if (s == load.slots / 2 + 1)
+            LOAD_POINT (p, 2); // part of the filters written
+        if (load.filters[s].used)
+        {
+            for (int k = 0; k < fieldCount; ++k)
+                p.bank.setField (s, k, load.filters[s].fields[k]);
+            p.bank.setName (s, load.filters[s].own ? load.filters[s].name : nullptr);
+        }
+        else
+            p.bank.clearSlot (s);
+    }
+    if (load.slots == 0)
+        LOAD_POINT (p, 2);
+    for (int q = 1; q <= load.sequences; ++q)
+        p.bank.setSequence (q, load.steps[q], load.lengths[q]);
+}
+
+// Every value at once, from the main thread (a state or a preset loaded), and a state's bank. The edit filter's
+// fields are not taken from `values`: they show the bank's filter that Filter picks. A state's values land at once
+// (settled); a preset's glide in. The test hook's steps: 1 before anything is written; for a state 2 partway through
+// its bank and 3 after it; then (a preset's 2 to 5) partway through the values, after them, once the count is even,
+// and at the end.
+void setAll (Plugin& p, const float* values, Bank bank)
+{
+    const bool state = bank != Bank::keep;
+    [[maybe_unused]] const int b = state ? 2 : 0; // the steps a state's bank adds
+    LOAD_POINT (p, 1);
+    const uint32_t count = beginMain (p);
+    if (state)
+    {
+        writeBank (p, bank);
+        LOAD_POINT (p, 3);
+    }
     for (uint32_t i = 0; i < paramCount; ++i)
     {
         if (paramTable[i].id == ParamId::output)
-            LOAD_POINT (p, 2); // part of them written: those before Output
+            LOAD_POINT (p, b + 2); // part of them written: those before Output
         if (! isEditField (paramTable[i].id))
             p.values[i].store (values[i], std::memory_order_relaxed);
     }
     showFilter (p, editSlot (p), false);
-    if (settle)
+    if (state)
         p.settleAt.store (count + 2, std::memory_order_relaxed);
-    LOAD_POINT (p, 3);
-    p.loadCount.store (count + 2, std::memory_order_release); // even: whole
-    LOAD_POINT (p, 4);
+    LOAD_POINT (p, b + 3);
+    endMain (p, count, state);
+    LOAD_POINT (p, b + 4);
     p.mainChanged.store (true, std::memory_order_release);
     p.screen.presetLoaded();
     if (! p.active) // not processing: the engine takes them now; otherwise at the next block
+    {
+        takeBankNow (p);
         for (uint32_t i = 0; i < paramCount; ++i)
             p.applied[i] = p.values[i].load (std::memory_order_relaxed), p.engine.set (paramTable[i].id, p.applied[i]);
+    }
     invalidatePage (p);
-    LOAD_POINT (p, 5);
+    LOAD_POINT (p, b + 5);
 }
 
 bool stateSave (const clap_plugin* plugin, const clap_ostream* stream)
@@ -423,7 +512,7 @@ bool stateSave (const clap_plugin* plugin, const clap_ostream* stream)
         if (! writeAll (stream, &pair, sizeof (pair)))
             return false;
     }
-    const Store& bank = p.engine.bank();
+    const Store& bank = p.bank;
     const uint32_t sizes[2] = { (uint32_t) slotCount, (uint32_t) fieldCount };
     if (! writeAll (stream, bankTag, 4) || ! writeAll (stream, sizes, sizeof (sizes)))
         return false;
@@ -455,9 +544,10 @@ bool stateSave (const clap_plugin* plugin, const clap_ostream* stream)
     return true;
 }
 
-// The bank and the sequences of a version 2 state, after its values: each part read whole before any of it is used,
-// so a cut-off state changes nothing. Counts other than this version's are read as far as both go.
-bool loadBank (Plugin& p, const clap_istream* stream)
+// The bank and the sequences of a version 2 state, after its values, read into `bankLoad` (writeBank() puts them in
+// the bank): each part read whole before any of it is used, so a cut-off state changes nothing. Counts other than
+// this version's are read as far as both go.
+bool readBank (Plugin& p, const clap_istream* stream)
 {
     char tag[4];
     uint32_t sizes[2];
@@ -496,18 +586,8 @@ bool loadBank (Plugin& p, const clap_istream* stream)
         for (int i = 0; i < maxSteps; ++i)
             steps[q][i] = i < lengths[q] ? seq[1 + (size_t) i] : 0;
     }
-    Store& bank = p.engine.bank();
-    for (int s = 1; s <= std::min<int> ((int) sizes[0], slotCount); ++s)
-        if (filters[s].used)
-        {
-            for (int k = 0; k < fieldCount; ++k)
-                bank.setField (s, k, filters[s].fields[k]);
-            bank.setName (s, filters[s].own ? filters[s].name : nullptr);
-        }
-        else
-            bank.clearSlot (s);
-    for (int q = 1; q <= std::min<int> ((int) seqSizes[0], sequenceCount); ++q)
-        bank.setSequence (q, steps[q], lengths[q]);
+    p.bankLoad.slots = std::min<int> ((int) sizes[0], slotCount);
+    p.bankLoad.sequences = std::min<int> ((int) seqSizes[0], sequenceCount);
     return true;
 }
 
@@ -537,14 +617,9 @@ bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
     }
     if (! sawFilter && oldCube >= 0.0f) // 0.1.0's Cube: the factory's filter for it, F01..F16
         loaded[paramIndex (ParamId::filter)] = clampParam (paramTable[paramIndex (ParamId::filter)], std::round (oldCube) + 1.0f);
-    if (header[0] >= 2)
-    {
-        if (! loadBank (p, stream))
-            return false;
-    }
-    else
-        p.engine.bank().factory();
-    setAll (p, loaded, true);
+    if (header[0] >= 2 && ! readBank (p, stream))
+        return false;
+    setAll (p, loaded, header[0] >= 2 ? Bank::state : Bank::factory);
     return true;
 }
 
@@ -565,7 +640,7 @@ bool presetFromLocation (const clap_plugin* plugin, uint32_t kind, const char*, 
     }
     float values[paramCount];
     presetValuesOf (*preset, values);
-    setAll (p, values, false);
+    setAll (p, values, Bank::keep);
     if (p.hostParams != nullptr && p.hostParams->rescan != nullptr)
         p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
     if (hostPresets != nullptr && hostPresets->loaded != nullptr)
@@ -644,6 +719,7 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
     if (! (rate >= 1000.0 && rate <= 768000.0)) // no real host's rate lies outside this; the maths needs a positive one
         return false;
     auto& p = of (plugin);
+    takeBankNow (p); // a page edit no block took before the last deactivation
     for (uint32_t i = 0; i < paramCount; ++i) // values the host set while inactive: in place before the glides settle
         p.applied[i] = p.values[i].load (std::memory_order_relaxed), p.engine.set (paramTable[i].id, p.applied[i]);
     p.engine.prepare (rate, maxFrames);
@@ -753,6 +829,48 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         inR = process->audio_inputs[0].channel_count > 1 ? process->audio_inputs[0].data32[1] : nullptr;
     }
 
+    // What the main thread wrote (a state loaded while playing, a preset, the page): values, and the bank when it moved.
+    // Taken only if no load or page input was writing while this block read it; otherwise none of it is, and a later
+    // block takes it all. The values are taken with the bank even before mainChanged says so: a state's bank is never
+    // heard without the state's values. The bank goes in now, before the sound moves on by frames the host did not run
+    // it for (as before it was copied: that heard the page's edits at once); the values after that, a state's settled.
+    // The preset revision is told after a load's count is even, so a block that reads a new one finds that load whole.
+    const uint32_t presetRevision = p.feed.presetRevision.load (std::memory_order_acquire);
+    const bool mainSet = p.mainChanged.exchange (false, std::memory_order_acquire);
+    const bool bankPending = p.bankChanged.load (std::memory_order_relaxed);
+    LOAD_POINT (p, 100); // the test hook's: a load may end here, after this block read the flags and before the count
+    bool bankSet = false, take = false;
+    float now[paramCount];
+    uint32_t settleAt = 0;
+    if (mainSet || bankPending)
+    {
+        const uint32_t count = p.loadCount.load (std::memory_order_acquire);
+        // The bank's flag only after the count: endMain sets it before it makes the count even, so a count that ends a
+        // bank write shows that write's flag. Read before the count, a load ending in between would be taken without
+        // its bank.
+        bankSet = p.bankChanged.exchange (false, std::memory_order_acquire);
+        for (uint32_t i = 0; i < paramCount; ++i)
+            now[i] = p.values[i].load (std::memory_order_relaxed);
+        settleAt = p.settleAt.load (std::memory_order_relaxed);
+        if (bankSet)
+            p.bankCopy.copySound (p.bank);
+        std::atomic_thread_fence (std::memory_order_acquire);
+        if ((count & 1u) != 0 || p.loadCount.load (std::memory_order_relaxed) != count)
+        {
+            // Being written: none of it yet.
+            if (mainSet)
+                p.mainChanged.store (true, std::memory_order_relaxed);
+            if (bankSet)
+                p.bankChanged.store (true, std::memory_order_relaxed);
+        }
+        else
+        {
+            if (bankSet)
+                p.engine.bank().copySound (p.bankCopy);
+            take = true;
+        }
+    }
+
     // Frames the host did not run it for since its last call: CLAP's steady_time counts on by more than the last
     // call's frames (hdslaveOS from 0.8.3-hdslave.4 counts every block it does not run it in: asleep, its slot
     // bypassed, its track frozen or empty). The sound moves on by them first, as it would have run every block, before
@@ -771,31 +889,16 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     }
     p.steadyNext = steady >= 0 && steady <= INT64_MAX - (int64_t) frames ? steady + (int64_t) frames : -1;
 
-    // Values the main thread changed (a state loaded while playing, the page): looked through only when it wrote some.
-    // They are taken only if no load was writing while this block read them; otherwise none are, and a later block
-    // takes them all. A state among them settles its glides: its values land at once. The preset revision is told
-    // after a load's count is even, so a block that reads a new one finds that load whole.
-    const uint32_t presetRevision = p.feed.presetRevision.load (std::memory_order_acquire);
-    const bool mainSet = p.mainChanged.exchange (false, std::memory_order_acquire);
+    // The values the main thread changed, taken above (looked through only when it wrote some, or the bank). A state
+    // among them settles its glides: its values land at once.
     bool settled = false;
-    if (mainSet)
+    if (take)
     {
-        const uint32_t count = p.loadCount.load (std::memory_order_acquire);
-        float now[paramCount];
         for (uint32_t i = 0; i < paramCount; ++i)
-            now[i] = p.values[i].load (std::memory_order_relaxed);
-        const uint32_t settleAt = p.settleAt.load (std::memory_order_relaxed);
-        std::atomic_thread_fence (std::memory_order_acquire);
-        if ((count & 1u) != 0 || p.loadCount.load (std::memory_order_relaxed) != count)
-            p.mainChanged.store (true, std::memory_order_relaxed); // a load is being written: none of it yet
-        else
-        {
-            for (uint32_t i = 0; i < paramCount; ++i)
-                if (now[i] != p.applied[i])
-                    p.applied[i] = now[i], p.engine.set (paramTable[i].id, now[i]);
-            settled = settleAt != p.settleTaken;
-            p.settleTaken = settleAt;
-        }
+            if (now[i] != p.applied[i])
+                p.applied[i] = now[i], p.engine.set (paramTable[i].id, now[i]);
+        settled = settleAt != p.settleTaken;
+        p.settleTaken = settleAt;
     }
     if (settled)
         p.engine.settle();
@@ -987,7 +1090,18 @@ bool screenDraw (const void* plugin, const melodee_screen_frame_t* c)
     return drew;
 }
 
-void applyScreenEdits (Plugin& p, const hdui::Edits& edits, bool used, uint32_t commandsBefore)
+// A page input is done writing (it began with beginMain, before the page read it): a block takes the bank, if it
+// moved, with the values. Not processing, the sound takes the bank now.
+void endPage (Plugin& p, uint32_t count, uint32_t bankBefore)
+{
+    LOAD_POINT (p, 1); // the test hook's steps, as a load's: the input's writes made,
+    endMain (p, count, p.bank.changes() != bankBefore);
+    LOAD_POINT (p, 2); // ... and its count even
+    if (! p.active)
+        takeBankNow (p);
+}
+
+void applyScreenEdits (Plugin& p, const hdui::Edits& edits, bool used, uint32_t commandsBefore, uint32_t count, uint32_t bankBefore)
 {
     bool changed = false;
     for (int i = 0; i < edits.count; ++i)
@@ -1002,11 +1116,12 @@ void applyScreenEdits (Plugin& p, const hdui::Edits& edits, bool used, uint32_t 
                 p.commands.press ((int) (edit.id - ParamId::trigInc));
             continue;
         }
-        setValue (p, index, edit.value, false);
+        setValue (p, index, edit.value, From::page);
         p.outgoing.fetch_or (1ull << index, std::memory_order_release);
         p.mainChanged.store (true, std::memory_order_release);
         changed = true;
     }
+    endPage (p, count, bankBefore);
     if (changed && ! p.active)
         for (uint32_t i = 0; i < paramCount; ++i)
             p.engine.set (paramTable[i].id, p.values[i].load (std::memory_order_relaxed));
@@ -1030,8 +1145,9 @@ bool screenInput (const void* plugin, const melodee_screen_input_t* e)
     p.inputSeen.store (true, std::memory_order_release); // wakes the page, even an input it has no use for
     hdui::Edits edits;
     const uint32_t commandsBefore = p.commands.count();
+    const uint32_t count = beginMain (p), bankBefore = p.bank.changes(); // the page may edit the bank (filters, sequences)
     const bool used = p.screen.input ((hdui::Key) e->kind, e->value, e->shift, edits);
-    applyScreenEdits (p, edits, used, commandsBefore);
+    applyScreenEdits (p, edits, used, commandsBefore, count, bankBefore);
     return used;
 }
 
@@ -1073,7 +1189,7 @@ void markSp16Edits (Plugin& p)
 }
 
 void applySp16Edits (Plugin& p, const uint32_t nextIds[2], int nextCount, const hdui::Edits& edits, bool used, uint32_t commandsBefore,
-                     uint32_t bankBefore)
+                     uint32_t count, uint32_t bankBefore)
 {
     bool changed = false, gestureChanged = false;
     // Close any open gesture that is no longer active AND won't receive a final edit on this same call.
@@ -1114,7 +1230,7 @@ void applySp16Edits (Plugin& p, const uint32_t nextIds[2], int nextCount, const 
             continue;
         }
         const float clamped = clampParam (paramTable[index], edit.value);
-        setValue (p, index, clamped, false);
+        setValue (p, index, clamped, From::page);
         p.mainChanged.store (true, std::memory_order_release);
         const bool standalone = ! hasGesture (p, edit.id);
         if (standalone)
@@ -1131,6 +1247,7 @@ void applySp16Edits (Plugin& p, const uint32_t nextIds[2], int nextCount, const 
         p.openGestureCount = 0;
         gestureChanged = true;
     }
+    endPage (p, count, bankBefore);
     if (changed && ! p.active)
         for (uint32_t i = 0; i < paramCount; ++i)
             p.engine.set (paramTable[i].id, p.values[i].load (std::memory_order_relaxed));
@@ -1154,7 +1271,7 @@ void applySp16Edits (Plugin& p, const uint32_t nextIds[2], int nextCount, const 
     if (used && p.sp16Open.load (std::memory_order_relaxed))
         askRedraw16 (p);
     // A parameter set here, or a filter or sequence the page changed in the bank (a command is neither).
-    p.sp16Unsaved |= changed || p.engine.bank().changes() != bankBefore;
+    p.sp16Unsaved |= changed || p.bank.changes() != bankBefore;
     markSp16Edits (p);
 }
 
@@ -1306,13 +1423,13 @@ bool spTouchCommon (const void* plugin, int32_t phase, int32_t x, int32_t y, boo
     const uint32_t prevPage = p.screen.currentRemotePageId();
     hdui::Edits edits;
     const auto before = p.commands.count();
-    const uint32_t bankBefore = p.engine.bank().changes();
+    const uint32_t count = beginMain (p), bankBefore = p.bank.changes(); // the page may edit the bank (filters, sequences)
     const bool used = p.sp16Editor->touch (phase, x, y, p.screen, p.values, edits);
     if (used)
         p.inputSeen.store (true, std::memory_order_release);
     uint32_t nextIds[2] = { hdui::noParam, hdui::noParam };
     const int nextCount = p.sp16Editor->activeDragParams (nextIds);
-    applySp16Edits (p, nextIds, nextCount, edits, used, before, bankBefore);
+    applySp16Edits (p, nextIds, nextCount, edits, used, before, count, bankBefore);
     if (suggest)
         suggestSp16Page (p, prevPage);
     return used;
@@ -1327,11 +1444,11 @@ bool spTurnCommon (const void* plugin, int32_t delta, bool suggest)
     p.inputSeen.store (true, std::memory_order_release);
     hdui::Edits edits;
     const uint32_t commandsBefore = p.commands.count();
-    const uint32_t bankBefore = p.engine.bank().changes();
+    const uint32_t count = beginMain (p), bankBefore = p.bank.changes(); // the page may edit the bank (filters, sequences)
     const bool used = p.screen.input (hdui::Key::wheel, delta, false, edits);
     uint32_t nextIds[2] = { hdui::noParam, hdui::noParam };
     const int nextCount = p.sp16Editor ? p.sp16Editor->activeDragParams (nextIds) : 0;
-    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore, bankBefore);
+    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore, count, bankBefore);
     if (suggest)
         suggestSp16Page (p, prevPage);
     return used;
@@ -1346,11 +1463,11 @@ bool spPushCommon (const void* plugin, bool suggest)
     p.inputSeen.store (true, std::memory_order_release);
     hdui::Edits edits;
     const uint32_t commandsBefore = p.commands.count();
-    const uint32_t bankBefore = p.engine.bank().changes();
+    const uint32_t count = beginMain (p), bankBefore = p.bank.changes(); // the page may edit the bank (filters, sequences)
     const bool used = p.screen.input (hdui::Key::push, 1, false, edits);
     uint32_t nextIds[2] = { hdui::noParam, hdui::noParam };
     const int nextCount = p.sp16Editor ? p.sp16Editor->activeDragParams (nextIds) : 0;
-    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore, bankBefore);
+    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore, count, bankBefore);
     if (suggest)
         suggestSp16Page (p, prevPage);
     return used;

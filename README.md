@@ -116,11 +116,29 @@ them, and settles when a state's count is newer than the last it took. A preset 
 A test build with a hook runs a block at each step of a state's and a preset's load (one partway through the values),
 with and without a value waiting, and finds the same output, to the bit, as when that block runs before the load or
 after it (with a value waiting, possibly before that value too). The desktop build's copy of 0.3.4 has the same fix
-(its own test, `load_test`, run by `build-macos.sh`; the Windows build does not run it). Not yet covered: the filters
-and sequences a state carries still go into the bank slot by slot, before the values, so a block that runs while they
-do can hear part of the new bank under the old values, settled a block later. No block runs then on the MPC (above); a
-desktop host or the SP-16 may load a state into a running effect. Every fingerprint hash holds; 0.3.10 has not been run
-on the MPC or the SP-16.
+(its own test, `load_test`, run by `build-macos.sh`; the Windows build does not run it).
+
+0.3.10 also makes a state's filters and sequences part of the same load: a block that runs while a state loads hears its
+bank with its values, or neither. Up to 0.3.9 the bank went into the filters the sound reads slot by slot, before the
+values, so a block in between heard the new filters under the old values. No block runs then on the MPC (above); a
+desktop host or the SP-16 may load a state into a running effect. Now the plug-in keeps two banks: the one the page, the
+host's filter names and a saved state use, which its main thread edits, and the one the sound reads. A state's load, and
+a page input (Copy, Restore, a sequence's steps), writes the first while the load count is odd; a block copies it only
+from an even count that did not move while it copied, together with the values, and otherwise leaves both for a later
+block. It looks at the bank's flag only after the count, so a load that ends just before the count is read is taken with
+its bank. A host's edit-filter values (Cube to XForm>Dist) still go into both at once, on the thread that runs the
+sound; a flushed one also has the next block copy the bank again, in case a host flushed from another thread while a
+block copied. A state saved straight after a load is the state loaded, bank and all, with no block in between. The test
+build's hook now also stops a state's load partway through its bank and after it, a page input once its writes are made,
+and each block after it has read what is waiting, where a whole load may run: a state with filters of its own loads with
+nothing, a flushed value or a page edit (Restore) waiting, a page Copy is heard whole, and a page edit to the bank must
+reach the sound at all. The values' fix alone fails 29 of these checks; six broken variants of the fix fail too (the
+bank taken unchecked or its flag read before the count, the values taken only with mainChanged, a page input uncounted
+or its bank edit dropped, the copy without the sequences). The copy (about 1,550 values, twice) runs only in the block
+that takes a bank edit; across `tools/bench.sh`'s eight cases a block costs from 387 instructions fewer to 251 more than
+0.3.9's (worst 133,343 against 133,715, typical 55,756 against 55,739, standing still 39,142 against 38,891). The
+desktop build's copy of 0.3.4 has the same change. Every fingerprint hash holds; 0.3.10 has not been run on the MPC or
+the SP-16.
 
 ## Donate
 

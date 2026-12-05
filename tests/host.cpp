@@ -382,32 +382,44 @@ struct Memory
 // whole load, settled, or none of it: that block and every one after it are the same, to the bit, as with the load
 // just before it or just after it. Before 0.3.9 a block after the load published its values but before it asked for
 // the settle took them gliding, and the settle came a block late. The hook build runs a block at each step. Then again
-// with a value a flush changed still waiting when the load starts (a page edit does the same): the block takes the
-// load whole, or that value alone, or nothing yet (the value and the load both at the next block); before 0.3.9 the
-// waiting value let a block take the loaded values with no settle. And all of it again for a preset, which glides to
-// its values instead of settling. (A state's bank still lands slot by slot before any of this: the factory's bank
-// here, as in the instance it loads into.)
+// with a value a flush changed still waiting when the load starts: the block takes the load whole, or that value alone,
+// or nothing yet (the value and the load both at the next block); before 0.3.9 the waiting value let a block take the
+// loaded values with no settle. Then with a page edit to the bank waiting (Restore: F01 back to the factory's), which
+// must not let a block take the bank while the load writes it. And a block that has read what is waiting but not yet
+// the count when the load ends (the hook's step 100) takes the load whole. And all of it again for a preset, which
+// glides to its values instead of settling. A state's bank (its filters and sequences) is part of the load: here its F01, the
+// filter heard before it, and its F10, the one heard after, are not the factory's. Up to 0.3.9 the bank went in slot
+// by slot before the values, so a block partway through it heard the state's F01 with the old values.
 void testBlockInsideLoad (const clap_plugin_factory* hooked)
 {
     const auto* shipped = factory;
     factory = hooked;
-    std::vector<uint8_t> state; // far from what plays: another filter, morphed, quieter
+    std::vector<uint8_t> state; // far from what plays: another filter, morphed, quieter, and a bank of its own
     {
         Memory m;
         Instance s;
-        s.setup ({ { "Filter", 10 }, { "Morph", 0.9 }, { "Output", -12.0 } }, 0.01);
+        s.setup ({ { "Filter", 1 }, { "Left Gain", -12.0 }, { "Right Gain", -9.0 }, { "Morph Offset", 40.0 } }, 0.01);
+        s.setup ({ { "Filter", 10 }, { "Freq Offset", -30.0 }, { "Morph", 0.9 }, { "Output", -12.0 } }, 0.01);
         CHECK (s.state->save (s.plugin, &m.out));
         state = m.bytes;
     }
     const auto noise = whiteNoise (128 * 40, 0.5f, 7);
     for (const bool preset : { false, true })
-    for (const bool waiting : { false, true })
+    for (const int waiting : { 0, 1, 2 }) // nothing, a flush's value, a page edit to the bank
     {
         // `where` -1: the load, then the blocks; -2: a block, the load, the rest; -3: a block before the flush too;
-        // else a block at that step of the load.
+        // -4: the load inside a block, after it read the flags (the hook's step 100); else a block at that step of the
+        // load.
         auto run = [&] (int where, int* steps)
         {
             Instance a;
+            const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+            auto input = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, 0 }; return screen->input (a.plugin, &e); };
+            if (waiting == 2) // F01 edited, and the page's Restore armed: its second push puts the factory's F01 back
+            {
+                a.setup ({ { "Filter", 1 }, { "Freq Offset", -30.0 } }, 0.01);
+                CHECK (input (MELODEE_SCREEN_STEP, 1) && input (MELODEE_SCREEN_WHEEL, 16) && input (MELODEE_SCREEN_PUSH, 0));
+            }
             size_t at = 0;
             std::vector<float> heard;
             auto block = [&] {
@@ -422,28 +434,51 @@ void testBlockInsideLoad (const clap_plugin_factory* hooked)
                 block();
             if (where == -3)
                 block();
-            if (waiting)
+            if (waiting == 1)
             {
                 Events edit;
                 edit.param (0, a.id ("Morph"), 0.2);
                 OutEvents told;
                 a.params->flush (a.plugin, &edit.in, &told.out);
             }
+            else if (waiting == 2)
+                CHECK (input (MELODEE_SCREEN_PUSH, 0) && a.value ("Freq Offset") == 0.0);
             if (where == -2)
                 block();
-            loadPoint = [&] (int step) {
-                if (steps != nullptr) *steps = std::max (*steps, step);
-                if (step == where) block();
+            auto load = [&] {
+                if (preset)
+                    CHECK (a.loadPreset ("wide-space"));
+                else
+                {
+                    Memory m;
+                    m.bytes = state;
+                    CHECK (a.state->load (a.plugin, &m.in));
+                    if (where == -1) // saved again before any block takes it: the state as it was loaded, bank and all
+                    {
+                        Memory again;
+                        CHECK (a.state->save (a.plugin, &again.out) && again.bytes == state);
+                    }
+                }
             };
-            if (preset)
-                CHECK (a.loadPreset ("wide-space"));
+            if (where == -4)
+            {
+                bool loaded = false;
+                loadPoint = [&] (int step) { if (step == 100 && ! loaded) loaded = true, load(); };
+                block();
+                loadPoint = nullptr;
+                CHECK (loaded);
+            }
             else
             {
-                Memory m;
-                m.bytes = state;
-                CHECK (a.state->load (a.plugin, &m.in));
+                loadPoint = [&] (int step) {
+                    if (step == 100) // a block's own (-4's)
+                        return;
+                    if (steps != nullptr) *steps = std::max (*steps, step);
+                    if (step == where) block();
+                };
+                load();
+                loadPoint = nullptr;
             }
-            loadPoint = nullptr;
             if (where == -1)
                 block();
             for (int i = 0; i < 24; ++i)
@@ -452,21 +487,120 @@ void testBlockInsideLoad (const clap_plugin_factory* hooked)
         };
         int steps = 0;
         const auto loadFirst = run (-1, &steps), blockFirst = run (-2, nullptr), blockBefore = run (-3, nullptr);
-        CHECK (steps == 5);
+        CHECK (steps == (preset ? 5 : 7)); // a state's three more: before its bank, partway through it, after it
         CHECK (loadFirst != blockFirst);
-        CHECK (waiting == (blockBefore != blockFirst) && loadFirst != blockBefore);
+        CHECK ((waiting != 0) == (blockBefore != blockFirst) && loadFirst != blockBefore);
+        // The load inside a block: with something waiting the block looked for it, and takes the load whole; with
+        // nothing it took nothing, and the next block takes the load.
+        CHECK (run (-4, nullptr) == (waiting != 0 ? loadFirst : blockFirst));
         for (int step = 1; step <= steps; ++step)
         {
             const auto heard = run (step, nullptr);
             const bool whole = heard == loadFirst, none = heard == blockFirst, held = heard == blockBefore;
             if (! whole && ! none && ! held)
                 std::printf ("  a block at step %d of %d of a %s load%s heard part of it\n", step, steps, preset ? "preset" : "state",
-                             waiting ? " (a value waiting)" : "");
+                             waiting == 1 ? " (a value waiting)" : waiting == 2 ? " (a page edit waiting)" : "");
             CHECK (whole || none || held);
             CHECK (step != 1 || none);
             CHECK (step != steps || whole);
         }
     }
+    factory = shipped;
+}
+
+// A block that runs while a page input is being written hears all of it or none of it. Copy puts the filter Filter
+// picks into the first empty one (the bank) and picks that one (a value) in one input; a block run partway through
+// hears neither, and the next block both. Were the input's writes not counted, a block there could take the new
+// Filter before the copy was in the sound's bank: an empty filter.
+void testBlockInsidePageEdit (const clap_plugin_factory* hooked)
+{
+    const auto* shipped = factory;
+    factory = hooked;
+    const auto noise = whiteNoise (128 * 40, 0.5f, 7);
+    // `where` -1: the input, then the blocks; -2: a block, the input, the rest; else a block at that step of the input.
+    auto run = [&] (int where, int* steps)
+    {
+        Instance a;
+        a.setup ({ { "Filter", 1 }, { "Freq Offset", -30.0 } }, 0.01);
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, 0 }; return screen->input (a.plugin, &e); };
+        CHECK (in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_WHEEL, 15)); // FILTER, its Copy
+        size_t at = 0;
+        std::vector<float> heard;
+        auto block = [&] {
+            const Stereo in { std::vector<float> (noise.l.begin() + (long) at, noise.l.begin() + (long) at + 128),
+                              std::vector<float> (noise.r.begin() + (long) at, noise.r.begin() + (long) at + 128) };
+            at += 128;
+            const auto o = a.run (in, 128);
+            heard.insert (heard.end(), o.l.begin(), o.l.end());
+            heard.insert (heard.end(), o.r.begin(), o.r.end());
+        };
+        for (int i = 0; i < 8; ++i)
+            block();
+        if (where == -2)
+            block();
+        loadPoint = [&] (int step) {
+            if (step == 100) // a block's own
+                return;
+            if (steps != nullptr) *steps = std::max (*steps, step);
+            if (step == where) block();
+        };
+        CHECK (in (MELODEE_SCREEN_PUSH, 0));
+        loadPoint = nullptr;
+        CHECK (a.value ("Filter") == cortex::factoryFilterCount + 1 && a.value ("Freq Offset") == -30.0);
+        if (where == -1)
+            block();
+        for (int i = 0; i < 24; ++i)
+            block();
+        return heard;
+    };
+    int steps = 0;
+    const auto inputFirst = run (-1, &steps), blockFirst = run (-2, nullptr);
+    CHECK (steps == 2);
+    CHECK (inputFirst != blockFirst);
+    for (int step = 1; step <= steps; ++step)
+    {
+        const auto heard = run (step, nullptr);
+        const bool whole = heard == inputFirst, none = heard == blockFirst;
+        if (! whole && ! none)
+            std::printf ("  a block at step %d of %d of a page input heard part of it\n", step, steps);
+        CHECK (step != 1 || none);
+        CHECK (step != steps || whole);
+    }
+    // And a page's edit to the bank reaches the sound: Restore (two pushes) puts the factory's F01 back, heard just as a
+    // host setting back the one field it changed. Were the page's bank edits not handed over, the sound would keep the
+    // edited F01.
+    auto restore = [&] (bool page)
+    {
+        Instance a;
+        a.setup ({ { "Filter", 1 }, { "Freq Offset", -30.0 } }, 0.01);
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, 0 }; return screen->input (a.plugin, &e); };
+        CHECK (in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_WHEEL, 16) && in (MELODEE_SCREEN_PUSH, 0)); // FILTER, Restore armed
+        size_t at = 0;
+        std::vector<float> heard;
+        for (int i = 0; i < 33; ++i)
+        {
+            if (i == 8 && page)
+                CHECK (in (MELODEE_SCREEN_PUSH, 0));
+            else if (i == 8)
+            {
+                Events edit;
+                edit.param (0, a.id ("Freq Offset"), 0.0);
+                OutEvents told;
+                a.params->flush (a.plugin, &edit.in, &told.out);
+            }
+            const Stereo block { std::vector<float> (noise.l.begin() + (long) at, noise.l.begin() + (long) at + 128),
+                                 std::vector<float> (noise.r.begin() + (long) at, noise.r.begin() + (long) at + 128) };
+            at += 128;
+            const auto o = a.run (block, 128);
+            heard.insert (heard.end(), o.l.begin(), o.l.end());
+            heard.insert (heard.end(), o.r.begin(), o.r.end());
+        }
+        CHECK (a.value ("Freq Offset") == 0.0);
+        return heard;
+    };
+    CHECK (restore (true) == restore (false));
     factory = shipped;
 }
 
@@ -2423,6 +2557,7 @@ int main (int argc, char** argv)
         if (hookEntry != nullptr)
         {
             testBlockInsideLoad (static_cast<const clap_plugin_factory*> (hookEntry->get_factory (CLAP_PLUGIN_FACTORY_ID)));
+            testBlockInsidePageEdit (static_cast<const clap_plugin_factory*> (hookEntry->get_factory (CLAP_PLUGIN_FACTORY_ID)));
             hookEntry->deinit();
         }
     }

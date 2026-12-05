@@ -1278,6 +1278,31 @@ void testFilterSettings()
         CHECK (st.emptyAfter (49) == 51 && st.emptyAfter (64) == 33 && st.usedFrom (32, 1) == 50 && st.usedFrom (50, -1) == 32);
         st.factorySlot (50);
         CHECK (! st.used (50));
+        // copySound brings over everything the sound reads, as one change: every filter's fields and whether it is in
+        // use, every sequence's steps and length (the plug-in's copy for its engine, cortex.cpp).
+        Store from, to;
+        from.copy (17, 50);
+        from.setField (3, fieldFreqOffset, 12.5f);
+        from.clearSlot (5);
+        const uint8_t steps[5] = { 3, 9, 50, 2, 1 };
+        from.setSequence (12, steps, 5);
+        from.setSequence (1, steps + 1, 2);
+        const uint32_t before = to.changes();
+        to.copySound (from);
+        bool same = true;
+        for (int s = 1; s <= slotCount; ++s)
+        {
+            same &= to.used (s) == from.used (s);
+            for (int f = 0; f < fieldCount; ++f)
+                same &= to.field (s, f) == from.field (s, f);
+        }
+        for (int q = 1; q <= sequenceCount; ++q)
+        {
+            same &= to.length (q) == from.length (q);
+            for (int i = 0; i < maxSteps; ++i)
+                same &= to.step (q, i) == from.step (q, i);
+        }
+        CHECK (same && to.changes() != before && to.used (50) && ! to.used (5) && to.length (12) == 5 && to.step (12, 2) == 50);
         // 0.1.0's dip for a cube change: 3 ms, exactly.
         CHECK (fadeSeconds (fadeDefault) == 0.003f && st.field (1, fieldEnter) == fadeDefault);
     }

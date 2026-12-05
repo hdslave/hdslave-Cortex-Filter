@@ -437,7 +437,8 @@ public:
         }
     }
 
-    // The filters and sequences (shared with the plug-in's main thread: filters.h).
+    // The filters and sequences the sound reads (filters.h). The plug-in keeps the bank its main thread edits apart,
+    // and brings this one up to date on the audio thread (cortex.cpp); an engine used on its own has only this one.
     Store& bank() { return store; }
     const Store& bank() const { return store; }
 
