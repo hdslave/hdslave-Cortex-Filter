@@ -1915,6 +1915,143 @@ void testSixteenScreenV2AndRemoteControls ()
     v2->on_close (a.plugin);
 }
 
+// An SP-16 host that saves a plug-in's state only once it is marked dirty (freesp16 0.4.1): this one offers no
+// Melodee screen, and clap.state's mark_dirty (counted). Every other test runs on `host`, without it.
+int stateMarks = 0;
+const void* sp16SaveHostExtension (const clap_host* h, const char* id)
+{
+    static const clap_host_state state { [] (const clap_host*) { ++stateMarks; } };
+    if (std::strcmp (id, CLAP_EXT_STATE) == 0)
+        return &state;
+    if (std::strcmp (id, MELODEE_SCREEN_CLAP_HOST) == 0)
+        return nullptr;
+    return hostExtension (h, id);
+}
+
+clap_host sp16SaveHost {
+    CLAP_VERSION, nullptr, "Cortex Filter SP-16 save test host", "tests", "", "1",
+    sp16SaveHostExtension, [] (const clap_host*) {}, [] (const clap_host*) { ++processes; }, [] (const clap_host*) {},
+};
+
+// A state's sequence `q`'s length (its "SEQS" block: tag, count, steps, then each sequence's length and steps).
+int sequenceLength (Instance& a, int q)
+{
+    Memory m;
+    if (! a.state->save (a.plugin, &m.out))
+        return -1;
+    const auto seqs = std::search (m.bytes.begin(), m.bytes.end(), std::begin ("SEQS"), std::begin ("SEQS") + 4);
+    const size_t at = (size_t) (seqs - m.bytes.begin()) + 12 + (size_t) (q - 1) * (1 + cortex::maxSteps);
+    return seqs == m.bytes.end() || at >= m.bytes.size() ? -1 : m.bytes[at];
+}
+
+// The SP-16 page's edits are what a state holds, and the host does not count the page's own value reports as a change
+// of state, so the page calls mark_dirty: once a drag ends (never while the finger moves), once for a selector edit,
+// once for a step added to a sequence (no parameter moves), and once for a drag the closing page ends. Tabs, the
+// selector's rows, the sequencer's triggers, opening and closing the page, a host's own edits and the sequence playing
+// mark nothing.
+void testSixteenSaveMarks()
+{
+    stateMarks = 0;
+    Instance a (48000.0, 4096, &sp16SaveHost);
+    const auto* v2 = static_cast<const sixteen_plugin_screen_t*> (a.plugin->get_extension (a.plugin, SIXTEEN_EXT_SCREEN));
+    CHECK (v2 != nullptr);
+    if (v2 == nullptr)
+        return;
+    auto touch = [&] (int phase, int x, int y) { return v2->touch (a.plugin, phase, x, y); };
+    auto tap = [&] (int x, int y) {
+        CHECK (touch (SIXTEEN_TOUCH_DOWN, x, y));
+        touch (SIXTEEN_TOUCH_UP, x, y);
+    };
+    auto tab = [&] (int i) { tap (218 + i * 70 + 30, 24); }; // CUBE, FILTER, SEQ, TRIG ...
+    uint16_t w = 0, h = 0;
+    CHECK (v2->preferred_size (a.plugin, &w, &h));
+
+    // Opening, the tabs, the selector's rows and closing with no edit: nothing.
+    v2->on_open (a.plugin, w, h);
+    for (int i : { 1, 2, 3, 4, 5, 6, 7, 1 })
+        tab (i);
+    CHECK (v2->selector_turn (a.plugin, 2));
+    CHECK (v2->selector_turn (a.plugin, -2));
+    tab (0);
+    v2->on_close (a.plugin);
+    v2->on_open (a.plugin, w, h);
+    CHECK (stateMarks == 0);
+
+    // The cube dragged: nothing while the finger moves, one mark at its release. The selector on CUBE picks the next
+    // filter: one mark.
+    const double morph = a.value ("Morph"), filter = a.value ("Filter");
+    CHECK (touch (SIXTEEN_TOUCH_DOWN, 100, 150));
+    CHECK (touch (SIXTEEN_TOUCH_MOVE, 125, 125));
+    CHECK (touch (SIXTEEN_TOUCH_MOVE, 150, 100));
+    CHECK (a.value ("Morph") != morph);
+    CHECK (stateMarks == 0);
+    CHECK (touch (SIXTEEN_TOUCH_UP, 150, 100));
+    CHECK (stateMarks == 1);
+    CHECK (v2->selector_turn (a.plugin, 1));
+    CHECK (a.value ("Filter") != filter);
+    CHECK (stateMarks == 2);
+
+    // FILTER's second card (a field of the edit filter, kept in the bank): one mark, at the release.
+    tab (1);
+    const double cube = a.value ("Cube");
+    CHECK (touch (SIXTEEN_TOUCH_DOWN, 657, 120));
+    CHECK (touch (SIXTEEN_TOUCH_MOVE, 657, 100));
+    CHECK (touch (SIXTEEN_TOUCH_MOVE, 657, 80));
+    CHECK (a.value ("Cube") != cube);
+    CHECK (stateMarks == 2);
+    CHECK (touch (SIXTEEN_TOUCH_UP, 657, 80));
+    CHECK (stateMarks == 3);
+
+    // TRIG 2/2's INC, DEC and RESET fire the sequencer and save nothing.
+    tab (3);
+    for (int k = 0; k < 6; ++k)
+        v2->selector_turn (a.plugin, 1);
+    clap_remote_controls_page_t page {};
+    const auto* remote = static_cast<const clap_plugin_remote_controls_t*> (a.plugin->get_extension (a.plugin, CLAP_EXT_REMOTE_CONTROLS));
+    CHECK (remote != nullptr && remote->get (a.plugin, 6, &page) && page.param_ids[0] == a.id ("Inc") && page.param_ids[2] == a.id ("Reset"));
+    for (int k = 0; k < 3; ++k)
+    {
+        const int asked = processes;
+        tap (506 + (k % 2) * 137 + 60, 58 + (k / 2) * 114 + 57);
+        CHECK (processes > asked); // the press reached the sequencer's queue, so the page asked for a process call
+    }
+    CHECK (stateMarks == 3);
+
+    // A host's edit (Sequence 1, the factory's), the sequence playing on a phrase for two seconds, and stopped: nothing.
+    // The same state with no sequence sounds otherwise, so the sequence is heard stepping.
+    a.setup ({ { "Sequence", 1 }, { "Inc Clock", 7 }, { "Reset Clock", 1 } }, 0.05);
+    Memory copy;
+    CHECK (a.state->save (a.plugin, &copy.out));
+    Instance still;
+    CHECK (still.state->load (still.plugin, &copy.in));
+    still.setup ({ { "Sequence", 0 } }, 0.05);
+    const Stereo phrase = loop (48000.0, 2.0);
+    still.played = a.played;
+    const Stereo stepped = a.run (phrase, 128), held = still.run (phrase, 128);
+    CHECK (maxDifference (stepped, held) > 1e-3f);
+    a.run (Stereo { std::vector<float> (9600, 0.0f), std::vector<float> (9600, 0.0f) }, 128, {}, 2, nullptr, false);
+    CHECK (stateMarks == 3);
+
+    // SEQ: the selector to "+ Add step" (the row after the last step), then Push: a step added, no parameter moved,
+    // one mark.
+    tab (2);
+    const int length = sequenceLength (a, 1);
+    CHECK (length > 0 && length < cortex::maxSteps);
+    CHECK (v2->selector_turn (a.plugin, length));
+    CHECK (stateMarks == 3);
+    CHECK (v2->selector_push (a.plugin));
+    CHECK (sequenceLength (a, 1) == length + 1);
+    CHECK (stateMarks == 4);
+
+    // A cube drag the closing page ends: one mark, at the close.
+    tab (0);
+    CHECK (touch (SIXTEEN_TOUCH_DOWN, 100, 150));
+    CHECK (touch (SIXTEEN_TOUCH_MOVE, 60, 190));
+    CHECK (stateMarks == 4);
+    v2->on_close (a.plugin);
+    CHECK (stateMarks == 5);
+}
+
 int main (int argc, char** argv)
 {
     if (argc < 3)
@@ -1954,6 +2091,7 @@ int main (int argc, char** argv)
     testFxStrip (folder);
     testSixteenScreen (folder);
     testSixteenScreenV2AndRemoteControls ();
+    testSixteenSaveMarks();
     entry->deinit();
     std::printf ("host: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

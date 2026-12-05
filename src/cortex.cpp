@@ -75,6 +75,10 @@ struct Plugin
     std::atomic<uint32_t> screenQueueHead { 0 }, screenQueueTail { 0 };
     int openGestureCount = 0;
     uint32_t openGestures[2] = { hdui::noParam, hdui::noParam };
+    // What a state holds (a parameter, a filter of the bank, a sequence) changed on the SP-16 page and not yet told
+    // to the host as unsaved: told once no drag of the page is open, so the host's next save keeps it (main thread).
+    const clap_host_state* hostState = nullptr;
+    bool sp16Unsaved = false;
     std::atomic<bool> paintAsked { false };
     std::atomic<uint64_t> meterUntilFrame { 0 }; // the page's meters are kept up until this frame (a second after a paint)
     uint32_t sincePaint = 0; // frames since the audio thread last asked for a paint
@@ -588,6 +592,7 @@ bool pluginInit (const clap_plugin* plugin)
     if (s16 != nullptr && s16->struct_size >= sizeof (sixteen_host_screen_t) && s16->version >= SIXTEEN_SCREEN_VERSION)
         p.hostScreen16 = s16;
     p.hostTimer = static_cast<const clap_host_timer_support_t*> (p.host->get_extension (p.host, CLAP_EXT_TIMER_SUPPORT));
+    p.hostState = static_cast<const clap_host_state*> (p.host->get_extension (p.host, CLAP_EXT_STATE));
     return true;
 }
 
@@ -1008,7 +1013,19 @@ bool listHas (const uint32_t* ids, int count, uint32_t id)
     return false;
 }
 
-void applySp16Edits (Plugin& p, const uint32_t nextIds[2], int nextCount, const hdui::Edits& edits, bool used, uint32_t commandsBefore)
+// The page's unsaved edits told to the host (clap.state's mark_dirty), once its drags have ended: one mark a drag,
+// tap or press, none while a finger moves.
+void markSp16Edits (Plugin& p)
+{
+    if (! p.sp16Unsaved || p.openGestureCount > 0)
+        return;
+    p.sp16Unsaved = false;
+    if (p.hostState != nullptr && p.hostState->mark_dirty != nullptr)
+        p.hostState->mark_dirty (p.host);
+}
+
+void applySp16Edits (Plugin& p, const uint32_t nextIds[2], int nextCount, const hdui::Edits& edits, bool used, uint32_t commandsBefore,
+                     uint32_t bankBefore)
 {
     bool changed = false, gestureChanged = false;
     // Close any open gesture that is no longer active AND won't receive a final edit on this same call.
@@ -1088,6 +1105,9 @@ void applySp16Edits (Plugin& p, const uint32_t nextIds[2], int nextCount, const 
         p.host->request_process (p.host);
     if (used && p.sp16Open.load (std::memory_order_relaxed))
         askRedraw16 (p);
+    // A parameter set here, or a filter or sequence the page changed in the bank (a command is neither).
+    p.sp16Unsaved |= changed || p.engine.bank().changes() != bankBefore;
+    markSp16Edits (p);
 }
 
 void suggestSp16Page (Plugin& p, uint32_t prevPage)
@@ -1111,6 +1131,7 @@ void sp16CloseCommon (Plugin& p)
         if (p.active && p.host != nullptr && p.host->request_process != nullptr)
             p.host->request_process (p.host);
     }
+    markSp16Edits (p); // a drag the closing page ended
 }
 
 // clap.remote-controls (SPEC 6.2)
@@ -1237,12 +1258,13 @@ bool spTouchCommon (const void* plugin, int32_t phase, int32_t x, int32_t y, boo
     const uint32_t prevPage = p.screen.currentRemotePageId();
     hdui::Edits edits;
     const auto before = p.commands.count();
+    const uint32_t bankBefore = p.engine.bank().changes();
     const bool used = p.sp16Editor->touch (phase, x, y, p.screen, p.values, edits);
     if (used)
         p.inputSeen.store (true, std::memory_order_release);
     uint32_t nextIds[2] = { hdui::noParam, hdui::noParam };
     const int nextCount = p.sp16Editor->activeDragParams (nextIds);
-    applySp16Edits (p, nextIds, nextCount, edits, used, before);
+    applySp16Edits (p, nextIds, nextCount, edits, used, before, bankBefore);
     if (suggest)
         suggestSp16Page (p, prevPage);
     return used;
@@ -1257,10 +1279,11 @@ bool spTurnCommon (const void* plugin, int32_t delta, bool suggest)
     p.inputSeen.store (true, std::memory_order_release);
     hdui::Edits edits;
     const uint32_t commandsBefore = p.commands.count();
+    const uint32_t bankBefore = p.engine.bank().changes();
     const bool used = p.screen.input (hdui::Key::wheel, delta, false, edits);
     uint32_t nextIds[2] = { hdui::noParam, hdui::noParam };
     const int nextCount = p.sp16Editor ? p.sp16Editor->activeDragParams (nextIds) : 0;
-    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore);
+    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore, bankBefore);
     if (suggest)
         suggestSp16Page (p, prevPage);
     return used;
@@ -1275,10 +1298,11 @@ bool spPushCommon (const void* plugin, bool suggest)
     p.inputSeen.store (true, std::memory_order_release);
     hdui::Edits edits;
     const uint32_t commandsBefore = p.commands.count();
+    const uint32_t bankBefore = p.engine.bank().changes();
     const bool used = p.screen.input (hdui::Key::push, 1, false, edits);
     uint32_t nextIds[2] = { hdui::noParam, hdui::noParam };
     const int nextCount = p.sp16Editor ? p.sp16Editor->activeDragParams (nextIds) : 0;
-    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore);
+    applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore, bankBefore);
     if (suggest)
         suggestSp16Page (p, prevPage);
     return used;
