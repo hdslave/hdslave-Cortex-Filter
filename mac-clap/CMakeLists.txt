@@ -104,6 +104,15 @@ elseif(WIN32)
     )
 endif()
 
+# The plug-in source with a hook at each step of a load (HDSLAVE_LOAD_HOOK), compiled into its own test: a block
+# run between the load's steps hears the whole load or none of it. Never part of the bundle.
+if(NOT MSVC)
+    add_executable(load_test "${CMAKE_SOURCE_DIR}/tests/load_test.cpp" "${CMAKE_SOURCE_DIR}/src/cortex.cpp")
+    target_compile_definitions(load_test PRIVATE HDSLAVE_LOAD_HOOK)
+    target_include_directories(load_test PRIVATE "${CLAP_INCLUDE_DIR}" "${CMAKE_SOURCE_DIR}/src" "${DESKTOP_DIR}")
+    target_compile_options(load_test PRIVATE -O2 -ffp-contract=fast -fno-math-errno -fno-trapping-math)
+endif()
+
 add_executable(host_test "${CMAKE_SOURCE_DIR}/tests/host_test.cpp")
 target_include_directories(host_test PRIVATE "${CLAP_INCLUDE_DIR}")
 if(APPLE)

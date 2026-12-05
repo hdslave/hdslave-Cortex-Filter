@@ -21,7 +21,10 @@ cd mac-clap
 ./sync-from-mpc.sh
 ```
 
-It copies `../src` over `src/`, applies the patch, and stops if a hunk no longer fits (a changed region needs the patch updated, not a half-copied tree), then builds and runs the host test. Currently synced to **0.3.4**.
+It copies `../src` over `src/`, applies the patch, and stops if a hunk no longer fits (a changed region needs the patch updated, not a half-copied tree), then builds and runs the host test and the load test. Currently synced to **0.3.4**, with 0.3.10's load fix
+carried onto it (a block that runs while a state loads takes all of its values, settled, or none of them;
+`tests/load_test.cpp` checks it, on macOS: the Windows script does not build it). The version it reports stays 0.3.4
+until the next sync.
 
 ## Build & Install (macOS)
 
