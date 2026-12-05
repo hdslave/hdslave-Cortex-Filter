@@ -105,6 +105,23 @@ and paired `GESTURE_BEGIN` / `PARAM_VALUE` / `GESTURE_END` output events for sin
 dual-parameter cube drags. The engine, presets, parameters, saved state and MPC page are untouched (every fingerprint
 hash holds).
 
+**Version 0.3.10** makes a block that runs while a state or preset loads take all of its values (a state's settled) or
+none of them, on the MPC and the SP-16. On the MPC a preset picked while the effect runs loads on the main thread as
+the audio thread runs blocks; hdslaveOS loads a state only into a copy of the plug-in it has just opened (a user
+preset, a project, an undo), before its first block. Up to 0.3.9 a state's load published its values and only then
+asked for the settle, so a block in between took them gliding and the settle came a block late; and a block could take
+part of a preset if a page edit or a flush had left the values marked changed. Now a load writes its values while a
+count is odd and makes it even after them; a block takes them only from an even count that did not move while it read
+them, and settles when a state's count is newer than the last it took. A preset still glides to its values, as before.
+A test build with a hook runs a block at each step of a state's and a preset's load (one partway through the values),
+with and without a value waiting, and finds the same output, to the bit, as when that block runs before the load or
+after it (with a value waiting, possibly before that value too). The desktop build's copy of 0.3.4 has the same fix
+(its own test, `load_test`, run by `build-macos.sh`; the Windows build does not run it). Not yet covered: the filters
+and sequences a state carries still go into the bank slot by slot, before the values, so a block that runs while they
+do can hear part of the new bank under the old values, settled a block later. No block runs then on the MPC (above); a
+desktop host or the SP-16 may load a state into a running effect. Every fingerprint hash holds; 0.3.10 has not been run
+on the MPC or the SP-16.
+
 ## Donate
 
 If you'd like to support the work on these plug-ins, you can donate at [ko-fi.com/hdslave](https://ko-fi.com/hdslave).
@@ -481,7 +498,9 @@ tools/artifacts.sh  # what the 8-frame control steps add to a tone under a movin
 - `tests/host.cpp` loads the plug-in through the CLAP API: description and ports, every parameter's text there and
   back, state (and older, foreign and cut-off states; 0.1.0's Cube loading as its factory filter; the bank and the
   sequences saved and loaded back to the byte, a sequence programmed on the page; a state loaded into a running
-  plug-in sounding to the bit as one loaded before activation), presets as preset discovery lists them (the edit
+  plug-in sounding to the bit as one loaded before activation, and a block run at each step of a state's or a preset's
+  load, through a test build's hook, taking all of its values (a state's settled) or none of them, to the bit, also with
+  a flushed value still waiting), presets as preset discovery lists them (the edit
   filter's controls showing the filter each picks); the measured response
   against the screen's for every cube at several points, Emphasis settings and three rates (within 0.05 dB); the
   Butterworth low and high pass measured with no help from the plug-in's maths; a vowel's formant peaks; the same

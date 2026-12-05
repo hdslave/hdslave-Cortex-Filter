@@ -39,7 +39,12 @@ struct Plugin
     // a state is loaded or the page changes one. The engine notices those at the next block.
     std::atomic<float> values[paramCount];
     std::atomic<bool> mainChanged { false };
-    std::atomic<bool> settle { false }; // a state was loaded: its values land at once, not gliding (Engine::settle)
+    // A load (setAll) writes its values while this count is odd, and makes it even after them. A block takes the values
+    // only from an even count that did not move while it read them: the whole load or none of it, whatever else set
+    // mainChanged. A state's load also sets `settleAt` to its count: a block that takes a newer one than `settleTaken`
+    // (the audio side's) settles (Engine::settle).
+    std::atomic<uint32_t> loadCount { 0 }, settleAt { 0 };
+    uint32_t settleTaken = 0;
     float applied[paramCount] {};
     Engine engine;
     bool active = false;
@@ -364,20 +369,46 @@ bool readAll (const clap_istream* s, void* data, uint64_t size)
     return true;
 }
 
+// Test builds only (built with HDSLAVE_LOAD_HOOK: tests/host.cpp's for the MPC, mac-clap/tests/load_test.cpp for the
+// desktop): a host offering this extension is called at each step of a load, and runs a block there, as an audio
+// thread may while the main thread loads. The shipped builds have no hook.
+#ifdef HDSLAVE_LOAD_HOOK
+struct LoadHook { void (*point) (const clap_host* host, int step); };
+#define LOAD_POINT(p, step) do { const auto* hook_ = (p).host != nullptr ? static_cast<const LoadHook*> ((p).host->get_extension ((p).host, "hdslave.test.load-point")) : nullptr; \
+                                 if (hook_ != nullptr) hook_->point ((p).host, step); } while (0)
+#else
+#define LOAD_POINT(p, step) do {} while (0)
+#endif
+
 // Every value at once, from the main thread (a state or a preset loaded). The edit filter's fields are not taken
-// from `values`: they show the bank's filter that Filter picks.
-void setAll (Plugin& p, const float* values)
+// from `values`: they show the bank's filter that Filter picks. A state's values land at once (`settle`); a preset's
+// glide in.
+void setAll (Plugin& p, const float* values, bool settle)
 {
+    LOAD_POINT (p, 1);
+    const uint32_t count = p.loadCount.load (std::memory_order_relaxed);
+    p.loadCount.store (count + 1, std::memory_order_relaxed); // odd: being written
+    std::atomic_thread_fence (std::memory_order_release);     // ... before any value is
     for (uint32_t i = 0; i < paramCount; ++i)
+    {
+        if (paramTable[i].id == ParamId::output)
+            LOAD_POINT (p, 2); // part of them written: those before Output
         if (! isEditField (paramTable[i].id))
             p.values[i].store (values[i], std::memory_order_relaxed);
+    }
     showFilter (p, editSlot (p), false);
+    if (settle)
+        p.settleAt.store (count + 2, std::memory_order_relaxed);
+    LOAD_POINT (p, 3);
+    p.loadCount.store (count + 2, std::memory_order_release); // even: whole
+    LOAD_POINT (p, 4);
     p.mainChanged.store (true, std::memory_order_release);
     p.screen.presetLoaded();
     if (! p.active) // not processing: the engine takes them now; otherwise at the next block
         for (uint32_t i = 0; i < paramCount; ++i)
             p.applied[i] = p.values[i].load (std::memory_order_relaxed), p.engine.set (paramTable[i].id, p.applied[i]);
     invalidatePage (p);
+    LOAD_POINT (p, 5);
 }
 
 bool stateSave (const clap_plugin* plugin, const clap_ostream* stream)
@@ -513,8 +544,7 @@ bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
     }
     else
         p.engine.bank().factory();
-    setAll (p, loaded);
-    p.settle.store (true, std::memory_order_release);
+    setAll (p, loaded, true);
     return true;
 }
 
@@ -535,7 +565,7 @@ bool presetFromLocation (const clap_plugin* plugin, uint32_t kind, const char*, 
     }
     float values[paramCount];
     presetValuesOf (*preset, values);
-    setAll (p, values);
+    setAll (p, values, false);
     if (p.hostParams != nullptr && p.hostParams->rescan != nullptr)
         p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
     if (hostPresets != nullptr && hostPresets->loaded != nullptr)
@@ -742,16 +772,31 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     p.steadyNext = steady >= 0 && steady <= INT64_MAX - (int64_t) frames ? steady + (int64_t) frames : -1;
 
     // Values the main thread changed (a state loaded while playing, the page): looked through only when it wrote some.
+    // They are taken only if no load was writing while this block read them; otherwise none are, and a later block
+    // takes them all. A state among them settles its glides: its values land at once. The preset revision is told
+    // after a load's count is even, so a block that reads a new one finds that load whole.
     const uint32_t presetRevision = p.feed.presetRevision.load (std::memory_order_acquire);
     const bool mainSet = p.mainChanged.exchange (false, std::memory_order_acquire);
+    bool settled = false;
     if (mainSet)
+    {
+        const uint32_t count = p.loadCount.load (std::memory_order_acquire);
+        float now[paramCount];
         for (uint32_t i = 0; i < paramCount; ++i)
+            now[i] = p.values[i].load (std::memory_order_relaxed);
+        const uint32_t settleAt = p.settleAt.load (std::memory_order_relaxed);
+        std::atomic_thread_fence (std::memory_order_acquire);
+        if ((count & 1u) != 0 || p.loadCount.load (std::memory_order_relaxed) != count)
+            p.mainChanged.store (true, std::memory_order_relaxed); // a load is being written: none of it yet
+        else
         {
-            const float v = p.values[i].load (std::memory_order_relaxed);
-            if (v != p.applied[i])
-                p.applied[i] = v, p.engine.set (paramTable[i].id, v);
+            for (uint32_t i = 0; i < paramCount; ++i)
+                if (now[i] != p.applied[i])
+                    p.applied[i] = now[i], p.engine.set (paramTable[i].id, now[i]);
+            settled = settleAt != p.settleTaken;
+            p.settleTaken = settleAt;
         }
-    const bool settled = p.settle.exchange (false, std::memory_order_acq_rel);
+    }
     if (settled)
         p.engine.settle();
 

@@ -3,7 +3,8 @@
 // known filters measured with no help from the plug-in's maths, the same output whatever the block size, Mix 0 giving
 // the input back to the bit, mono and missing inputs, in-place buffers, bounded output under abuse, and the page on
 // Melodee's screen. Writes demo renders (OUT_FOLDER/demo-*.wav) and the page's pictures (OUT_FOLDER/screen-*.png).
-//   host CortexFilter.clap OUT_FOLDER
+//   host CortexFilter.clap OUT_FOLDER CortexFilter-loadhook.clap
+// (the third: the plug-in built with HDSLAVE_LOAD_HOOK, for testBlockInsideLoad)
 #include "png.h"
 #include "signal.h"
 #include "wav.h"
@@ -46,8 +47,14 @@ std::vector<clap_id> suggestedPages;
 clap_id nextTimerId = 100;
 std::vector<std::pair<clap_id, uint32_t>> registeredTimers;
 std::vector<clap_id> unregisteredTimers;
+// The hook a test build of the plug-in (HDSLAVE_LOAD_HOOK) calls at each step of a load: `loadPoint` runs there.
+std::function<void (int)> loadPoint;
+struct LoadHook { void (*point) (const clap_host*, int step); };
+const LoadHook loadHook { [] (const clap_host*, int step) { if (loadPoint) loadPoint (step); } };
+
 const void* hostExtension (const clap_host*, const char* id)
 {
+    if (std::strcmp (id, "hdslave.test.load-point") == 0) return &loadHook;
     static const clap_host_log log { [] (const clap_host*, clap_log_severity s, const char* m) { std::printf ("  [plug-in log %d] %s\n", (int) s, m); } };
     static const clap_host_params params { [] (const clap_host*, clap_param_rescan_flags f) { rescans += (f & CLAP_PARAM_RESCAN_VALUES) != 0; },
                                            [] (const clap_host*, clap_id, clap_param_clear_flags) {}, [] (const clap_host*) { ++flushes; } };
@@ -370,6 +377,98 @@ struct Memory
         return (int64_t) n;
     } };
 };
+
+// A block that runs while a state loads, between two of the main thread's steps (as the audio thread may), hears the
+// whole load, settled, or none of it: that block and every one after it are the same, to the bit, as with the load
+// just before it or just after it. Before 0.3.9 a block after the load published its values but before it asked for
+// the settle took them gliding, and the settle came a block late. The hook build runs a block at each step. Then again
+// with a value a flush changed still waiting when the load starts (a page edit does the same): the block takes the
+// load whole, or that value alone, or nothing yet (the value and the load both at the next block); before 0.3.9 the
+// waiting value let a block take the loaded values with no settle. And all of it again for a preset, which glides to
+// its values instead of settling. (A state's bank still lands slot by slot before any of this: the factory's bank
+// here, as in the instance it loads into.)
+void testBlockInsideLoad (const clap_plugin_factory* hooked)
+{
+    const auto* shipped = factory;
+    factory = hooked;
+    std::vector<uint8_t> state; // far from what plays: another filter, morphed, quieter
+    {
+        Memory m;
+        Instance s;
+        s.setup ({ { "Filter", 10 }, { "Morph", 0.9 }, { "Output", -12.0 } }, 0.01);
+        CHECK (s.state->save (s.plugin, &m.out));
+        state = m.bytes;
+    }
+    const auto noise = whiteNoise (128 * 40, 0.5f, 7);
+    for (const bool preset : { false, true })
+    for (const bool waiting : { false, true })
+    {
+        // `where` -1: the load, then the blocks; -2: a block, the load, the rest; -3: a block before the flush too;
+        // else a block at that step of the load.
+        auto run = [&] (int where, int* steps)
+        {
+            Instance a;
+            size_t at = 0;
+            std::vector<float> heard;
+            auto block = [&] {
+                const Stereo in { std::vector<float> (noise.l.begin() + (long) at, noise.l.begin() + (long) at + 128),
+                                  std::vector<float> (noise.r.begin() + (long) at, noise.r.begin() + (long) at + 128) };
+                at += 128;
+                const auto o = a.run (in, 128);
+                heard.insert (heard.end(), o.l.begin(), o.l.end());
+                heard.insert (heard.end(), o.r.begin(), o.r.end());
+            };
+            for (int i = 0; i < 8; ++i)
+                block();
+            if (where == -3)
+                block();
+            if (waiting)
+            {
+                Events edit;
+                edit.param (0, a.id ("Morph"), 0.2);
+                OutEvents told;
+                a.params->flush (a.plugin, &edit.in, &told.out);
+            }
+            if (where == -2)
+                block();
+            loadPoint = [&] (int step) {
+                if (steps != nullptr) *steps = std::max (*steps, step);
+                if (step == where) block();
+            };
+            if (preset)
+                CHECK (a.loadPreset ("wide-space"));
+            else
+            {
+                Memory m;
+                m.bytes = state;
+                CHECK (a.state->load (a.plugin, &m.in));
+            }
+            loadPoint = nullptr;
+            if (where == -1)
+                block();
+            for (int i = 0; i < 24; ++i)
+                block();
+            return heard;
+        };
+        int steps = 0;
+        const auto loadFirst = run (-1, &steps), blockFirst = run (-2, nullptr), blockBefore = run (-3, nullptr);
+        CHECK (steps == 5);
+        CHECK (loadFirst != blockFirst);
+        CHECK (waiting == (blockBefore != blockFirst) && loadFirst != blockBefore);
+        for (int step = 1; step <= steps; ++step)
+        {
+            const auto heard = run (step, nullptr);
+            const bool whole = heard == loadFirst, none = heard == blockFirst, held = heard == blockBefore;
+            if (! whole && ! none && ! held)
+                std::printf ("  a block at step %d of %d of a %s load%s heard part of it\n", step, steps, preset ? "preset" : "state",
+                             waiting ? " (a value waiting)" : "");
+            CHECK (whole || none || held);
+            CHECK (step != 1 || none);
+            CHECK (step != steps || whole);
+        }
+    }
+    factory = shipped;
+}
 
 void testState()
 {
@@ -2316,6 +2415,22 @@ int main (int argc, char** argv)
     testSixteenScreenV2AndRemoteControls ();
     testSixteenSaveMarks();
     testSixteenPartialPaints();
+    if (argc > 3)
+    {
+        void* hookLibrary = dlopen (argv[3], RTLD_NOW | RTLD_LOCAL);
+        const auto* hookEntry = hookLibrary ? static_cast<const clap_plugin_entry*> (dlsym (hookLibrary, "clap_entry")) : nullptr;
+        CHECK (hookEntry != nullptr && hookEntry->init (argv[3]));
+        if (hookEntry != nullptr)
+        {
+            testBlockInsideLoad (static_cast<const clap_plugin_factory*> (hookEntry->get_factory (CLAP_PLUGIN_FACTORY_ID)));
+            hookEntry->deinit();
+        }
+    }
+    else
+    {
+        std::printf ("FAIL no load-hook build given (the third argument)\n");
+        ++failures;
+    }
     entry->deinit();
     std::printf ("host: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

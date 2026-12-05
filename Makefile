@@ -5,6 +5,8 @@
 #                   sound's fingerprint (tests/fingerprint.cpp: the output to the bit, against tests/fingerprint.txt)
 #   make bench      build/bench: a busy setting; tools/bench.sh counts its instructions
 #   make sanitize   the tests and fingerprint scenarios under AddressSanitizer and UBSan (build/asan)
+# The host test also loads build/test/CortexFilter-loadhook.clap, the plug-in with a test hook in its loads (never
+# shipped; kept out of the folders the shipped builds are in).
 CXX ?= g++
 OUT := build
 WARN := -Wall -Wextra -Werror
@@ -27,6 +29,11 @@ $(OUT)/CortexFilter.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
+# The same plug-in with a hook at each step of a load (HDSLAVE_LOAD_HOOK), for one host test only: never shipped.
+$(OUT)/test/CortexFilter-loadhook.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
+	@mkdir -p $(OUT)/test
+	$(CXX) $(CXXFLAGS) -DHDSLAVE_LOAD_HOOK $(SOURCES) $(LDFLAGS) -o $@
+
 $(OUT)/host: tests/host.cpp tests/wav.h tests/png.h tests/signal.h $(HEADERS) Makefile
 	@mkdir -p $(OUT)
 	$(CXX) $(TESTFLAGS) tests/host.cpp -ldl -o $@
@@ -39,9 +46,9 @@ $(OUT)/fingerprint: tests/fingerprint.cpp tests/signal.h Makefile
 	@mkdir -p $(OUT)
 	$(CXX) $(TESTFLAGS) tests/fingerprint.cpp -ldl -o $@
 
-test: $(OUT)/CortexFilter.clap $(OUT)/host $(OUT)/engine-test $(OUT)/fingerprint
+test: $(OUT)/CortexFilter.clap $(OUT)/test/CortexFilter-loadhook.clap $(OUT)/host $(OUT)/engine-test $(OUT)/fingerprint
 	$(OUT)/engine-test
-	$(OUT)/host $(OUT)/CortexFilter.clap $(OUT)
+	$(OUT)/host $(OUT)/CortexFilter.clap $(OUT) $(OUT)/test/CortexFilter-loadhook.clap
 	$(OUT)/fingerprint $(OUT)/CortexFilter.clap tests/fingerprint.txt > /dev/null
 
 # The sound's hashes after a change meant to change the sound (see tests/fingerprint.cpp).
@@ -62,11 +69,12 @@ SAN := -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-fr
 sanitize:
 	@mkdir -p $(OUT)/asan
 	$(CXX) $(subst -O3,-O1,$(CXXFLAGS)) $(SAN) $(SOURCES) -shared -Wl,--version-script=src/exports.map -o $(OUT)/asan/CortexFilter.clap
+	$(CXX) $(subst -O3,-O1,$(CXXFLAGS)) $(SAN) -DHDSLAVE_LOAD_HOOK $(SOURCES) -shared -Wl,--version-script=src/exports.map -o $(OUT)/asan/CortexFilter-loadhook.clap
 	$(CXX) -std=c++17 -O1 $(SAN) -Ithird_party/clap/include -Ithird_party/sp16plugins tests/host.cpp -ldl -o $(OUT)/asan/host
 	$(CXX) -std=c++17 $(subst -O3,-O1,$(OPT)) $(WARN) $(SAN) -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc tests/engine.cpp -o $(OUT)/asan/engine-test
 	$(CXX) -std=c++17 -O1 $(SAN) -Ithird_party/clap/include tests/fingerprint.cpp -ldl -o $(OUT)/asan/fingerprint
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 $(OUT)/asan/engine-test
-	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 $(OUT)/asan/host $(OUT)/asan/CortexFilter.clap $(OUT)/asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 $(OUT)/asan/host $(OUT)/asan/CortexFilter.clap $(OUT)/asan $(OUT)/asan/CortexFilter-loadhook.clap
 	@ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 \
 	    $(OUT)/asan/fingerprint $(OUT)/asan/CortexFilter.clap tests/fingerprint.txt > $(OUT)/asan/fingerprint.log 2>&1; \
 	    rc=$$?; if [ $$rc -gt 1 ]; then cat $(OUT)/asan/fingerprint.log; exit $$rc; fi; echo "sanitize: every fingerprint scenario ran clean"
@@ -81,6 +89,9 @@ sp16: $(OUT)/sp16/CortexFilter.clap
 $(OUT)/sp16/CortexFilter.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
 	@mkdir -p $(@D)
 	$(SP16_CXX) $(filter-out -mcpu=cortex-a55,$(CXXFLAGS)) -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp $(SOURCES) $(LDFLAGS) -o $@
+$(OUT)/sp16/test/CortexFilter-loadhook.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
+	@mkdir -p $(@D)
+	$(SP16_CXX) $(filter-out -mcpu=cortex-a55,$(CXXFLAGS)) -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -DHDSLAVE_LOAD_HOOK $(SOURCES) $(LDFLAGS) -o $@
 
 # The host tests on the device object, under qemu-arm as a Cortex-A9 with the toolchain's glibc 2.13 sysroot, also in
 # sp16-toolchain:gcc11-egl. The test program links libstdc++ statically: the sysroot's is older than GCC 11's.
@@ -89,6 +100,6 @@ $(OUT)/sp16/CortexFilter.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
 $(OUT)/sp16/host: tests/host.cpp tests/wav.h tests/png.h tests/signal.h $(HEADERS) Makefile
 	@mkdir -p $(@D)
 	$(SP16_CXX) $(TESTFLAGS) -Wno-psabi tests/host.cpp -static-libstdc++ -static-libgcc -ldl -o $@
-sp16-test: $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16/host
+sp16-test: $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16/test/CortexFilter-loadhook.clap $(OUT)/sp16/host
 	sp16-check-glibc $(OUT)/sp16/CortexFilter.clap
-	qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot $(OUT)/sp16/host $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16
+	qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot $(OUT)/sp16/host $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16 $(OUT)/sp16/test/CortexFilter-loadhook.clap
