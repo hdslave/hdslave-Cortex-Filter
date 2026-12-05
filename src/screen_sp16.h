@@ -119,12 +119,8 @@ struct Canvas
         return w;
     }
 
-    // The FX slot presents 285 canvas rows in 232.5 LCD pixels. Place the original
-    // Barlow coverage rows on the LCD grid so letters keep their aspect and baseline.
     void text(int x, int y, int right, const char *str, Ink colour, int size) const
     {
-        constexpr float canvasRowsPerPixel = SIXTEEN_SCREEN_DEFAULT_HEIGHT / 232.5f;
-        const int textTop = (int)std::lround(y / canvasRowsPerPixel);
         for (; *str; ++str)
         {
             const auto ch = (unsigned char)*str;
@@ -133,9 +129,9 @@ struct Canvas
                 return;
             for (int j = 0; j < g.h; ++j)
             {
-                const int row = textTop + g.y + j;
-                const int first = std::max(0, (int)std::lround(row * canvasRowsPerPixel));
-                const int end = std::min((int)s.height, (int)std::lround((row + 1) * canvasRowsPerPixel));
+                const int dy = y + g.y + j;
+                if (dy < 0 || dy >= s.height)
+                    continue;
                 for (int i = 0; i < g.w; ++i)
                 {
                     const int dx = x + g.x + i;
@@ -145,11 +141,10 @@ struct Canvas
                     const auto byte = font::masks[g.offset + k / 2];
                     const int a = (k & 1) ? byte & 15 : byte >> 4;
                     if (a)
-                        for (int dy = first; dy < end; ++dy)
-                        {
-                            auto &dst = s.pixels[dy * s.stride + dx];
-                            dst = hdui::mix(dst, colour, a == 15 ? 256 : a * 17);
-                        }
+                    {
+                        auto &dst = s.pixels[dy * s.stride + dx];
+                        dst = hdui::mix(dst, colour, a == 15 ? 256 : a * 17);
+                    }
                 }
             }
             x += g.advance;
@@ -160,8 +155,9 @@ struct Canvas
 
 struct Editor
 {
-    // The 780 x 285 extension is presented in a 780 x 232 physical-pixel FX viewport.
     static constexpr int navX = 218, tabW = 70, navH = 54;
+    static constexpr sixteen_screen_rect_t logoRect{(navX - wordmark::width) / 2, (navH - wordmark::height) / 2,
+                                                    wordmark::width, wordmark::height};
     static constexpr int scopeW = 500, cubeW = 216, controlsX = 506, colW = 137;
     static constexpr int top = 58, listTop = 101, listRowH = 43, visibleRows = 4;
     enum class Target
@@ -186,22 +182,9 @@ struct Editor
     {
         logo = wordmark::fixed;
         wordmark::drawMotion(logo.data(), wordmark::width, frame);
-        // The source is the original chrome artwork. Restore its physical aspect in the FX viewport.
-        for (int y = 0; y < 35; ++y)
-        {
-            const float sy = y * (wordmark::height - 1) / 34.f;
-            const int iy = (int)sy;
-            for (int x = 0; x < 202; ++x)
-            {
-                const float sx = x * (wordmark::width - 1) / 201.f;
-                const int ix = (int)sx, jx = std::min(ix + 1, wordmark::width - 1);
-                const Ink *a = logo.data() + iy * wordmark::width;
-                const Ink *b = logo.data() + std::min(iy + 1, wordmark::height - 1) * wordmark::width;
-                const int fx = (int)((sx - ix) * 256), fy = (int)((sy - iy) * 256);
-                const Ink p = hdui::mix(hdui::mix(a[ix], a[jx], fx), hdui::mix(b[ix], b[jx], fx), fy);
-                c.s.pixels[(9 + y) * c.s.stride + 8 + x] = p;
-            }
-        }
+        for (int y = 0; y < wordmark::height; ++y)
+            std::copy_n(logo.data() + y * wordmark::width, wordmark::width,
+                        c.s.pixels + (logoRect.y + y) * c.s.stride + logoRect.x);
     }
 
     void navigation(const Canvas &c, Screen &screen) const
@@ -226,7 +209,6 @@ struct Editor
             Point p;
             float depth;
             camera.at(x, y, z, p.x, p.y, depth);
-            p.y = 165.f + 1.22f * (p.y - 165.f);
             return p;
         };
         c.faceGradient({project(0, 0, 1), project(1, 0, 1), project(1, 1, 1), project(0, 1, 1)}, 0xff303954,
@@ -638,7 +620,7 @@ struct Editor
         else
         {
             if (drewLogo)
-                rects[count++] = {8, 9, 202, 35};
+                rects[count++] = logoRect;
             if (graph)
                 rects[count++] = {0, (int16_t)top, (uint16_t)scopeW, (uint16_t)(SIXTEEN_SCREEN_DEFAULT_HEIGHT - top)};
             if (drewCards)
