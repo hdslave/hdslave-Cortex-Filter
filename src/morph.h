@@ -260,9 +260,9 @@ __attribute__ ((always_inline)) inline Lane runBandStep (const Coefs& c, State& 
 }
 __attribute__ ((always_inline)) inline float runBand (const BandCoefs& c, BandState& s, float x) { return runBandStep (c, s, x); }
 
-// The filter's gain at a frequency whose tan(pi f / rate) is `t`, in dB (down to -200). Each band is the analog
+// The filter's gain at a frequency whose tan(pi f / rate) is `t`, as a power ratio (|H|^2). Each band is the analog
 // prototype at s = j t / g, which is what the trapezoidal filter is.
-inline float responseDbAt (const Design& d, double t)
+inline double responsePowerAt (const Design& d, double t)
 {
     double re = 1.0, im = 0.0;
     for (int b = 0; b < d.bands; ++b)
@@ -276,8 +276,10 @@ inline float responseDbAt (const Design& d, double t)
         re = r2, im = i2;
     }
     re = d.wet * re + d.dryGain, im = d.wet * im;
-    return (float) (10.0 * std::log10 (re * re + im * im + 1e-20));
+    return re * re + im * im;
 }
+// The same in dB (down to -200).
+inline float responseDbAt (const Design& d, double t) { return (float) (10.0 * std::log10 (responsePowerAt (d, t) + 1e-20)); }
 
 // How long the longest ring lasts: Bell Tower's hum at 27.5 Hz and Q 80 (full Emphasis), measured in
 // tests/engine.cpp by ringing it up and timing its fall to -100 dBFS. Reported to hosts as the tail.

@@ -258,6 +258,19 @@ public:
         }
     }
 
+    // Someone who draws the responses at their own columns (the SP-16 editor: one for every LCD pixel across its plot)
+    // takes each new design here, and this page's own `cols` columns are then not worked out. A page is drawn one way
+    // or the other, never both in turn: a slice one of them took is not in the other's rows (no host draws both).
+    struct ResponseSink
+    {
+        virtual void timeSlice (int index, const Design& d, float level) = 0;  // the waterfall's slice `index`
+        virtual void rightChannel (const Design& d, float level) = 0;         // the right channel, while it differs
+        virtual void morphSlice (int index, const Design& d, float level) = 0; // MORPH view's slice `index`
+    protected:
+        ~ResponseSink() = default;
+    };
+    ResponseSink* responseSink = nullptr;
+
     bool inFxChain = false; // the chain strip shows a single response, independent of the full page’s TIME/MORPH setting
 
     // The graphs move by themselves: sound ran through the filter lately, or MORPH view's landscape is still catching
@@ -360,15 +373,21 @@ public:
             Design d;
             designCube (cube, pointL, emphasis, rate, d);
             sliceHead = (sliceHead + 1) % slices;
-            for (int i = 0; i < cols; ++i)
-                sliceDb[sliceHead][i] = responseDbAt (d, columnT[i]) + level;
+            if (responseSink != nullptr)
+                responseSink->timeSlice (sliceHead, d, level);
+            else
+                for (int i = 0; i < cols; ++i)
+                    sliceDb[sliceHead][i] = responseDbAt (d, columnT[i]) + level;
             sliceCount = std::min (sliceCount + 1, slices);
             if (splitNow)
             {
                 designCube (cube, pointR, emphasis, rate, d);
                 const float right = store.used (slotNow) ? store.field (slotNow, fieldGainRight) : 0.0f;
-                for (int i = 0; i < cols; ++i)
-                    rightDb[i] = responseDbAt (d, columnT[i]) + right;
+                if (responseSink != nullptr)
+                    responseSink->rightChannel (d, right);
+                else
+                    for (int i = 0; i < cols; ++i)
+                        rightDb[i] = responseDbAt (d, columnT[i]) + right;
             }
             lastSliceMs = nowMs, shownCube = cube, shownEmphasis = emphasis, shownRate = rate, shownRight = pointR, shownSplit = splitNow;
             shownLevel = level;
@@ -970,8 +989,11 @@ private:
                 continue;
             Design d;
             designCube (cube, { (float) s / (morphSlices - 1), pointL.y, pointL.z }, emphasis, rate, d);
-            for (int i = 0; i < cols; ++i)
-                morphDb[s][i] = responseDbAt (d, columnT[i]) + level;
+            if (responseSink != nullptr)
+                responseSink->morphSlice (s, d, level);
+            else
+                for (int i = 0; i < cols; ++i)
+                    morphDb[s][i] = responseDbAt (d, columnT[i]) + level;
             morphAt[s] = { 0.0f, pointL.y, pointL.z };
             morphNext = (s + 1) % morphSlices;
             --budget;

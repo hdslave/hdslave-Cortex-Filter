@@ -2105,6 +2105,175 @@ void testSixteenSaveMarks()
     CHECK (stateMarks == 5);
 }
 
+// The SP-16 editor paints in parts. Two instances are played and touched alike: one is only ever painted in parts,
+// the other whole on every frame. Every pixel a partial paint changes lies in a rectangle it reports, the parts add
+// up to the whole picture on every frame, and a list that reads the same is left alone while sound moves the plot
+// beside it. A pixel scribbled on the list before each partial paint shows a repaint that went unreported.
+void testSixteenPartialPaints()
+{
+    Instance parts, whole;
+    Instance* both[2] = { &parts, &whole };
+    const sixteen_plugin_screen_t* ext[2] = {};
+    for (int i = 0; i < 2; ++i)
+        ext[i] = static_cast<const sixteen_plugin_screen_t*> (both[i]->plugin->get_extension (both[i]->plugin, SIXTEEN_EXT_SCREEN));
+    CHECK (ext[0] != nullptr && ext[1] != nullptr);
+    if (ext[0] == nullptr || ext[1] == nullptr)
+        return;
+    const uint16_t W = SIXTEEN_SCREEN_DEFAULT_WIDTH, H = SIXTEEN_SCREEN_DEFAULT_HEIGHT;
+    const int listRight = 217, scopeRight = 500, tabsBottom = 58; // the list panel's and the plot's right edges
+    const int markX = 100, markY = 280;                           // in the list panel, under its rows
+    const uint32_t mark = 0xffff00ffu;
+    std::vector<uint32_t> pixels[2] { std::vector<uint32_t> ((size_t) W * H, 0u), std::vector<uint32_t> ((size_t) W * H, 0u) };
+    sixteen_screen_surface_t surf[2] {};
+    sixteen_screen_rect_t rects[SIXTEEN_SCREEN_MAX_DIRTY] = {}, all[SIXTEEN_SCREEN_MAX_DIRTY] = {};
+    for (int i = 0; i < 2; ++i)
+    {
+        ext[i]->on_open (both[i]->plugin, W, H);
+        surf[i].struct_size = sizeof (surf[i]), surf[i].version = SIXTEEN_SCREEN_VERSION, surf[i].pixels = pixels[i].data();
+        surf[i].width = W, surf[i].height = H, surf[i].stride = W, surf[i].now_ms = 5000;
+        CHECK (ext[i]->render (both[i]->plugin, &surf[i], true, all, SIXTEEN_SCREEN_MAX_DIRTY) == 1);
+    }
+    const Stereo sound = loop (48000.0, 6.0, 3);
+    size_t at = 0;
+    int outside = 0, unequal = 0, paints = 0, listChanges = 0;
+    uint32_t count = 0;        // the rectangles of the last partial paint
+    bool listPainted = false;  // it took in the list panel
+    auto listOf = [&] (const std::vector<uint32_t>& px) {
+        std::vector<uint32_t> list;
+        for (int y = tabsBottom; y < H; ++y)
+            list.insert (list.end(), px.begin() + y * W, px.begin() + y * W + listRight);
+        return list;
+    };
+    auto frame = [&] (bool withSound, const std::vector<Change>& changes = {}) {
+        if (withSound)
+        {
+            const size_t n = 1920; // 40 ms
+            if (at + n > sound.l.size())
+                at = 0;
+            const Stereo slice { std::vector<float> (sound.l.begin() + at, sound.l.begin() + at + n), std::vector<float> (sound.r.begin() + at, sound.r.begin() + at + n) };
+            at += n;
+            for (Instance* inst : both)
+                inst->run (slice, 128, changes);
+        }
+        surf[0].now_ms += 40, surf[1].now_ms += 40;
+        // In parts, with the scribble on the list.
+        uint32_t& scribbled = pixels[0][(size_t) markY * W + markX];
+        const uint32_t under = scribbled;
+        scribbled = mark;
+        const auto before = pixels[0];
+        count = ext[0]->render (parts.plugin, &surf[0], false, rects, SIXTEEN_SCREEN_MAX_DIRTY);
+        listPainted = false;
+        for (uint32_t i = 0; i < count; ++i)
+            listPainted |= rects[i].x < listRight && rects[i].y + rects[i].height > tabsBottom;
+        bool out = false;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+                if (pixels[0][(size_t) y * W + x] != before[(size_t) y * W + x])
+                {
+                    bool covered = false;
+                    for (uint32_t i = 0; i < count; ++i)
+                        covered |= x >= rects[i].x && x < rects[i].x + rects[i].width && y >= rects[i].y && y < rects[i].y + rects[i].height;
+                    out |= ! covered;
+                }
+        outside += out;
+        if (scribbled == mark)
+            scribbled = under; // left alone: the scribble comes off again
+        // Whole, on the other instance: the same picture, the wordmark's cell aside (a whole paint keeps it awake).
+        const auto listBefore = listOf (pixels[1]);
+        ext[1]->render (whole.plugin, &surf[1], true, all, SIXTEEN_SCREEN_MAX_DIRTY);
+        listChanges += listOf (pixels[1]) != listBefore;
+        bool same = true;
+        for (int y = 0; y < H; ++y)
+            for (int x = y < 54 ? 218 : 0; x < W; ++x)
+                same &= pixels[0][(size_t) y * W + x] == pixels[1][(size_t) y * W + x];
+        unequal += ! same;
+        ++paints;
+    };
+    auto touch = [&] (int phase, int x, int y) {
+        bool used = false;
+        for (int i = 0; i < 2; ++i)
+            used = ext[i]->touch (both[i]->plugin, phase, x, y);
+        return used;
+    };
+    auto tab = [&] (int i) {
+        touch (SIXTEEN_TOUCH_DOWN, 218 + i * 70 + 30, 24);
+        touch (SIXTEEN_TOUCH_UP, 218 + i * 70 + 30, 24);
+    };
+    auto turn = [&] (int delta) {
+        for (int i = 0; i < 2; ++i)
+            ext[i]->selector_turn (both[i]->plugin, delta);
+    };
+
+    // CUBE with sound: the cube sways and the waterfall runs, so both panels are painted on every frame. (Sound runs
+    // from the first frame to the last but the rest at the end: the twin is painted on every frame, and a rest before
+    // a sounding frame would set the two instances' sway clocks apart.)
+    for (int i = 0; i < 24; ++i)
+    {
+        frame (true);
+        CHECK (count >= 1 && listPainted);
+    }
+    // FILTER with sound: once the page has been drawn, only the plot beside the list is, frame after frame.
+    tab (1);
+    frame (true);
+    int listPaints = 0, plotOnly = 0;
+    for (int i = 0; i < 24; ++i)
+    {
+        frame (true);
+        CHECK (count >= 1);
+        listPaints += listPainted;
+        for (uint32_t k = 0; k < count; ++k)
+            plotOnly += rects[k].x == listRight && rects[k].x + rects[k].width == scopeRight && rects[k].y == tabsBottom;
+    }
+    CHECK (listPaints == 0);
+    CHECK (plotOnly == 24);
+    // A turn of the selector moves the cursor: the list is painted with the next frame, and then rests again.
+    turn (1);
+    frame (true);
+    CHECK (listPainted);
+    frame (true);
+    CHECK (! listPainted);
+    // A value the host moves is painted too, when its row is on the list but not among the six cards: LFO > Morph
+    // with the cursor on LFO's last row.
+    tab (5);
+    for (int i = 0; i < 6; ++i)
+        turn (1);
+    frame (true);
+    frame (true);
+    CHECK (! listPainted);
+    frame (true, { { 0, parts.id ("LFO > Morph"), 0.5 } });
+    CHECK (listPainted);
+    frame (true);
+    CHECK (! listPainted);
+    // SEQ with a sequence running: the list is painted in the frames in which it changes (the step lit moves on),
+    // and in no other.
+    CHECK (parts.loadPreset ("acid-sequence") && whole.loadPreset ("acid-sequence"));
+    tab (2);
+    for (int i = 0; i < 8; ++i)
+        frame (true);
+    listPaints = 0, listChanges = 0;
+    for (int i = 0; i < 60; ++i)
+        frame (true), listPaints += listPainted;
+    CHECK (listChanges > 2 && listChanges < 30);
+    CHECK (listPaints == listChanges);
+    // A card dragged on CUBE, then left alone until the page rests.
+    tab (0);
+    touch (SIXTEEN_TOUCH_DOWN, 520, 70);
+    for (int i = 1; i <= 6; ++i)
+    {
+        touch (SIXTEEN_TOUCH_MOVE, 520, 70 - 5 * i);
+        frame (true);
+        CHECK (count >= 1);
+    }
+    touch (SIXTEEN_TOUCH_UP, 520, 40);
+    for (int i = 0; i < 130; ++i)
+        frame (false);
+    CHECK (count == 0);
+    CHECK (paints > 250 && outside == 0);
+    CHECK (unequal == 0);
+    for (int i = 0; i < 2; ++i)
+        ext[i]->on_close (both[i]->plugin);
+}
+
 int main (int argc, char** argv)
 {
     if (argc < 3)
@@ -2146,6 +2315,7 @@ int main (int argc, char** argv)
     testSixteenPresetCaption();
     testSixteenScreenV2AndRemoteControls ();
     testSixteenSaveMarks();
+    testSixteenPartialPaints();
     entry->deinit();
     std::printf ("host: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

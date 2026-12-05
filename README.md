@@ -388,6 +388,32 @@ seven-band case, 9.6% with distortion, 4.8% with Acid Steps, and 4.4% with the c
 compare the ARMv7 plug-in with `18679c0` under Cortex-A9 QEMU, over 750 CLAP process calls per case at 48 kHz.
 Physical SP-16 callback timing remains unmeasured.
 
+After 0.3.9 the SP-16 editor is drawn for a screen shown one canvas pixel to one panel pixel:
+
+- the response plot has a sample for every pixel column (204 across, where the MPC page's 112 were stretched), each
+  on the row its exact response rounds to;
+- tab names and list rows are centred in their boxes, a heading and the small text beside it share a baseline, a
+  sequence step's number and name do too, every card label is one size, and each meter follows its name at one
+  distance;
+- a list that reads the same is not painted again while sound moves the plot beside it.
+
+A paint also takes fewer instructions. The counts are guest instructions for one render call of the ARMv7 plug-in
+under Cortex-A9 QEMU against the toolchain's glibc 2.13 sysroot, with sound running and a paint every 40 ms, compared
+with `5482b1a` (`tools/sp16-paint.sh`):
+
+| Paint | `5482b1a` | of it in the C library | Now | of it in the C library | Pixels handed to the host |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Cube page | 1,884,070 | 731,571 | 948,756 | 21,292 | 117,127, unchanged |
+| Cube page, left and right apart | 2,294,564 | 1,090,064 | 1,047,530 | 25,545 | 117,127, unchanged |
+| Filter page (a list) | 1,265,061 | 447,228 | 453,394 | 24,824 | 116,522 → 67,263 |
+| Seq page, a sequence running | 1,319,179 | 456,367 | 536,773 | 26,551 | 116,522 → 85,735 |
+| A card dragged on the Cube page | 2,632,875 | 1,107,754 | 1,323,557 | 40,294 | 178,720, unchanged |
+
+The library's share was rounding (`floorf`, `lroundf` and `ceilf`, about 7,300 calls on a Cube paint) and a `log10`
+for each of the plot's columns; a paint no longer makes those. That sysroot's libm does its arithmetic in software,
+so how much of the share a unit gets back depends on its own C library. Outside the library a Cube paint is 20%
+shorter and a Filter page's 48%. Physical SP-16 paint timing remains unmeasured.
+
 The page's input and output meters are worked out only while Melodee paints the page.
 
 Since 0.3.3 the effect does not sleep while the envelope follower is still falling with an Env depth or Env Trigger

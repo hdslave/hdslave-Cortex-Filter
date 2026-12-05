@@ -9,12 +9,14 @@
 #include "params.h"
 #include "presets.h"
 #include "screen.h"
+#include "screen_sp16.h"
 #include "signal.h"
 
 #include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -1617,6 +1619,142 @@ void testPresets()
 }
 } // namespace
 
+// The SP-16 editor's plot has a sample for every pixel column, each on the row its exact response rounds to.
+void testSp16Plot()
+{
+    using sp16::Editor;
+    std::atomic<float> values[paramCount];
+    for (uint32_t i = 0; i < paramCount; ++i)
+        values[i].store (paramTable[i].def);
+    Feed feed;
+    Store store;
+    Commands commands;
+    Screen screen (values, feed, store, commands);
+    const float rate = 48000.0f;
+    feed.rate.store (rate);
+    const auto editor = std::make_unique<Editor>();
+    // The page hands its first slice over, which tells the editor the rate its columns are for.
+    editor->source = &screen;
+    screen.responseSink = editor.get();
+    screen.update (1000);
+    screen.responseSink = nullptr;
+    CHECK (editor->ownCount == 1 && editor->ownHead >= 0);
+    CHECK (Editor::plotCols == 204 && Editor::plotCols > Editor::pageCols); // one for every pixel, more than the MPC's page has
+
+    const float span = Editor::dbHigh - Editor::dbLow;
+    int compared = 0, wrong = 0, skipped = 0;
+    std::mt19937 random (7);
+    std::uniform_real_distribution<float> unit (0.0f, 1.0f);
+    for (int cube = -1; cube < cubeCount; ++cube)
+        for (int k = 0; k < 6; ++k)
+        {
+            const Position at { unit (random), unit (random), unit (random) };
+            const float emphasis = k == 0 ? 0.0f : 2.0f * unit (random) - 1.0f, level = k < 2 ? 0.0f : 30.0f * unit (random) - 18.0f;
+            Design d;
+            designCube (cube, at, emphasis, rate, d);
+            const int index = (editor->ownHead + 1) % Editor::slices;
+            editor->timeSlice (index, d, level);
+            for (int i = 0; i < Editor::plotCols; ++i)
+            {
+                const float hz = 20.0f * std::pow (1000.0f, (float) i / Editor::plotWidth);
+                const float rows = Editor::plotHeight * std::clamp ((responseDb (d, hz, rate) + level - Editor::dbLow) / span, 0.0f, 1.04f);
+                const int row = editor->timeRows[index][i];
+                if (std::fabs (rows - std::floor (rows) - 0.5f) < 2e-3f) // on a rounding edge: either row is right
+                {
+                    ++skipped;
+                    continue;
+                }
+                ++compared;
+                wrong += row != (int) std::lround (rows);
+            }
+        }
+    CHECK (wrong == 0);
+    CHECK (compared > 20 * skipped && compared > 20000);
+    CHECK (editor->ownCount == Editor::slices); // the slices came in turn: the editor holds a full history
+    // The right channel takes its own level, and a MORPH slice goes to its own place and to no other.
+    {
+        Design d;
+        designCube (2, { 0.3f, 0.6f, 0.4f }, 0.5f, rate, d);
+        auto rowsAt = [&] (float level, int i) {
+            const float hz = 20.0f * std::pow (1000.0f, (float) i / Editor::plotWidth);
+            return Editor::plotHeight * std::clamp ((responseDb (d, hz, rate) + level - Editor::dbLow) / span, 0.0f, 1.04f);
+        };
+        auto matches = [&] (const uint8_t* rows, float level) {
+            int off = 0;
+            for (int i = 0; i < Editor::plotCols; ++i)
+            {
+                const float r = rowsAt (level, i);
+                off += std::fabs (r - std::floor (r) - 0.5f) >= 2e-3f && rows[i] != (int) std::lround (r);
+            }
+            return off == 0;
+        };
+        editor->rightChannel (d, 6.0f);
+        CHECK (matches (editor->rightRows, 6.0f));
+        CHECK (! matches (editor->rightRows, 0.0f)); // six decibels is several rows: the level is in it
+        std::memset (editor->morphRows, 0xee, sizeof editor->morphRows);
+        editor->morphSlice (5, d, -3.0f);
+        CHECK (matches (editor->morphRows[5], -3.0f));
+        CHECK (std::all_of (editor->morphRows[4], editor->morphRows[4] + Editor::plotCols, [] (uint8_t r) { return r == 0xee; }));
+        CHECK (std::all_of (editor->morphRows[6], editor->morphRows[6] + Editor::plotCols, [] (uint8_t r) { return r == 0xee; }));
+        CHECK ((editor->morphHave & (1u << 5)) != 0);
+    }
+    // Another sample rate moves the columns: the page's next slice is worked out for it.
+    {
+        feed.rate.store (32000.0f);
+        editor->source = &screen;
+        screen.responseSink = editor.get();
+        screen.update (2000);
+        screen.responseSink = nullptr;
+        Design d;
+        designCube (7, { 0.5f, 0.9f, 0.5f }, 0.0f, 32000.0f, d);
+        const int index = (editor->ownHead + 1) % Editor::slices;
+        editor->timeSlice (index, d, 0.0f);
+        int off = 0, moved = 0;
+        for (int i = 0; i < Editor::plotCols; ++i)
+        {
+            const float hz = 20.0f * std::pow (1000.0f, (float) i / Editor::plotWidth);
+            const float at32 = Editor::plotHeight * std::clamp ((responseDb (d, hz, 32000.0f) - Editor::dbLow) / span, 0.0f, 1.04f);
+            const float at48 = Editor::plotHeight * std::clamp ((responseDb (d, hz, rate) - Editor::dbLow) / span, 0.0f, 1.04f);
+            off += std::fabs (at32 - std::floor (at32) - 0.5f) >= 2e-3f && editor->timeRows[index][i] != (int) std::lround (at32);
+            moved += std::lround (at32) != std::lround (at48);
+        }
+        CHECK (off == 0);
+        CHECK (moved > 0); // the two rates do differ here, so the check above could fail
+        feed.rate.store (rate);
+    }
+    // What is painted is those rows: in every column the front slice's line starts on the higher of the column's
+    // row and its left neighbour's (the line joins them), counted up from the plot's floor.
+    {
+        std::vector<uint32_t> pixels ((size_t) SIXTEEN_SCREEN_DEFAULT_WIDTH * SIXTEEN_SCREEN_DEFAULT_HEIGHT, 0u);
+        sixteen_screen_rect_t rects[4] = {};
+        values[paramIndex (ParamId::freq)].store (0.45f);
+        values[paramIndex (ParamId::emphasis)].store (0.8f);
+        CHECK (editor->paintV2 (pixels.data(), SIXTEEN_SCREEN_DEFAULT_WIDTH, SIXTEEN_SCREEN_DEFAULT_HEIGHT, SIXTEEN_SCREEN_DEFAULT_WIDTH,
+                                3000, screen, values, false, true, rects, 4) == 1);
+        const uint8_t* rows = editor->timeRows[editor->ownHead];
+        int off = 0, steps = 0;
+        for (int i = 0; i < Editor::plotCols; ++i)
+        {
+            const int expected = Editor::plotFloor - std::max<int> (rows[i], rows[std::max (0, i - 1)]);
+            int top = -1;
+            for (int y = Editor::top; y <= Editor::plotFloor && top < 0; ++y)
+                if (pixels[(size_t) y * SIXTEEN_SCREEN_DEFAULT_WIDTH + Editor::plotX + i] == sp16::cyan)
+                    top = y;
+            off += top != expected;
+            steps += i > 0 && rows[i] != rows[i - 1];
+        }
+        CHECK (off == 0);
+        CHECK (steps > 20); // a curve, not a flat line: a column out of place would show
+    }
+    // Out of range it stays on the plot: no higher than its top row, no lower than its floor.
+    Design flat;
+    designCube (-1, { 0.5f, 0.5f, 0.5f }, 0.0f, rate, flat);
+    editor->timeSlice (0, flat, 80.0f);
+    CHECK (std::all_of (editor->timeRows[0], editor->timeRows[0] + Editor::plotCols, [] (uint8_t r) { return r == Editor::maxRow; }));
+    editor->timeSlice (1, flat, -120.0f);
+    CHECK (std::all_of (editor->timeRows[1], editor->timeRows[1] + Editor::plotCols, [] (uint8_t r) { return r == 0; }));
+}
+
 int main()
 {
     testCubes();
@@ -1639,6 +1777,7 @@ int main()
     testVerifiedFixes();
     testDspImprovements();
     testPresets();
+    testSp16Plot();
     std::printf ("engine: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

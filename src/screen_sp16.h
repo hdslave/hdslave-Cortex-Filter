@@ -5,6 +5,7 @@
 #include <sixteen/screen.h>
 #include <sixteen/screen-v1.h>
 #include "ui/sp16_font.h"
+#include <limits>
 
 namespace cortex::sp16
 {
@@ -18,6 +19,35 @@ struct Point
     float x, y;
 };
 
+// Rounding without the C library. In the ARMv7 build floor, ceil and lround are calls into libm, and a paint made
+// thousands of them (in the toolchain's sysroot, whose libm does its arithmetic in software, each is hundreds of
+// instructions). These give the same integer for every finite value within the range of an int that a float holds
+// with its fraction (a screen coordinate is far inside it).
+inline int floorInt(float v)
+{
+    const int i = (int)v;
+    return i - (v < (float)i);
+}
+inline int ceilInt(float v)
+{
+    const int i = (int)v;
+    return i + (v > (float)i);
+}
+inline int roundInt(float v) // halves away from zero, as lround
+{
+    const int i = (int)v;
+    const float f = v - (float)i;
+    return i + (f >= .5f) - (f <= -.5f);
+}
+
+// The height of the capitals at each baked text size. text() puts their top edge at y.
+constexpr int capHeight[] = {9, 11, 16};
+// The y that centres a line of capitals in a box.
+constexpr int centred(int y, int height, int size)
+{
+    return y + (height - capHeight[size]) / 2;
+}
+
 struct Surface
 {
     uint32_t *pixels;
@@ -30,6 +60,16 @@ struct Canvas
 {
     Surface s;
 
+    // hdui::mix with red and blue through one multiply. No channel's sum carries into its neighbour, so the result
+    // is the same to the bit.
+    static Ink blend(Ink a, Ink b, int weight)
+    {
+        const uint32_t keep = 256u - (uint32_t)weight, add = (uint32_t)weight;
+        const uint32_t rb = (((a & 0x00ff00ffu) * keep + (b & 0x00ff00ffu) * add) >> 8) & 0x00ff00ffu;
+        const uint32_t g = (((a & 0x0000ff00u) * keep + (b & 0x0000ff00u) * add) >> 8) & 0x0000ff00u;
+        return 0xff000000u | rb | g;
+    }
+
     void box(int x, int y, int w, int h, Ink colour) const
     {
         for (int j = y; j < y + h; ++j)
@@ -40,7 +80,7 @@ struct Canvas
         if ((unsigned)x >= (unsigned)s.width || (unsigned)y >= (unsigned)s.height || alpha <= 0)
             return;
         auto &dst = s.pixels[y * s.stride + x];
-        dst = hdui::mix(dst, color, std::min(alpha, 256));
+        dst = blend(dst, color, std::min(alpha, 256));
     }
 
     // Two covered pixels per column (or row) keep oblique traces smooth on the LCD.
@@ -55,10 +95,10 @@ struct Canvas
         if (a.x > b.x)
             std::swap(a, b);
         const float slope = b.x - a.x > .001f ? (b.y - a.y) / (b.x - a.x) : 0.f;
-        for (int x = (int)std::lround(a.x), last = (int)std::lround(b.x); x <= last; ++x)
+        for (int x = roundInt(a.x), last = roundInt(b.x); x <= last; ++x)
         {
             const float y = a.y + (x - a.x) * slope;
-            const int iy = (int)std::floor(y), fraction = (int)((y - iy) * 256.f);
+            const int iy = floorInt(y), fraction = (int)((y - iy) * 256.f);
             if (steep)
             {
                 pixel(iy, x, color, 256 - fraction);
@@ -74,9 +114,10 @@ struct Canvas
 
     void disc(Point at, int radius, Ink color) const
     {
+        const int cx = roundInt(at.x), cy = roundInt(at.y);
         for (int y = -radius; y <= radius; ++y)
             for (int x = -radius; x <= radius; ++x)
-                pixel((int)std::lround(at.x) + x, (int)std::lround(at.y) + y, color,
+                pixel(cx + x, cy + y, color,
                       (int)(256.f * std::clamp(radius + .5f - std::sqrt((float)(x * x + y * y)), 0.f, 1.f)));
     }
 
@@ -89,7 +130,7 @@ struct Canvas
             top = std::min(top, p.y);
             bottom = std::max(bottom, p.y);
         }
-        for (int y = (int)std::ceil(top); y < bottom; ++y)
+        for (int y = ceilInt(top); y < bottom; ++y)
         {
             float left = (float)s.width, right = 0.f;
             for (int i = 0; i < 4; ++i)
@@ -102,7 +143,7 @@ struct Canvas
                     right = std::max(right, x);
                 }
             }
-            const int x = (int)std::ceil(left), w = (int)std::ceil(right) - x;
+            const int x = ceilInt(left), w = ceilInt(right) - x;
             if (w > 0)
                 box(x, y, w, 1, hdui::mix(upper, lower, (int)(256 * (y - top) / (bottom - top))));
         }
@@ -127,24 +168,20 @@ struct Canvas
             const auto &g = font::glyphs[size][(ch >= 32 && ch < 127 ? ch : '?') - 32];
             if (x + g.advance > right)
                 return;
-            for (int j = 0; j < g.h; ++j)
+            // Clip the glyph once; solid coverage is the ink itself.
+            const int gx = x + g.x, gy = y + g.y;
+            const int i0 = std::max(0, -gx), i1 = std::min((int)g.w, right - gx);
+            for (int j = std::max(0, -gy), j1 = std::min((int)g.h, (int)s.height - gy); j < j1; ++j)
             {
-                const int dy = y + g.y + j;
-                if (dy < 0 || dy >= s.height)
-                    continue;
-                for (int i = 0; i < g.w; ++i)
+                auto *row = s.pixels + (gy + j) * s.stride + gx;
+                for (int i = i0, k = j * g.w + i0; i < i1; ++i, ++k)
                 {
-                    const int dx = x + g.x + i;
-                    if (dx < 0 || dx >= right)
-                        continue;
-                    const int k = j * g.w + i;
                     const auto byte = font::masks[g.offset + k / 2];
                     const int a = (k & 1) ? byte & 15 : byte >> 4;
-                    if (a)
-                    {
-                        auto &dst = s.pixels[dy * s.stride + dx];
-                        dst = hdui::mix(dst, colour, a == 15 ? 256 : a * 17);
-                    }
+                    if (a == 15)
+                        row[i] = colour | 0xff000000u;
+                    else if (a)
+                        row[i] = blend(row[i], colour, a * 17);
                 }
             }
             x += g.advance;
@@ -153,13 +190,24 @@ struct Canvas
 
 };
 
-struct Editor
+struct Editor final : Screen::ResponseSink
 {
     static constexpr int navX = 218, tabW = 70, navH = 54;
     static constexpr sixteen_screen_rect_t logoRect{(navX - wordmark::width) / 2, (navH - wordmark::height) / 2,
                                                     wordmark::width, wordmark::height};
     static constexpr int scopeW = 500, cubeW = 216, controlsX = 506, colW = 137;
-    static constexpr int top = 58, listTop = 101, listRowH = 43, visibleRows = 4;
+    static constexpr int top = 58, bottom = SIXTEEN_SCREEN_DEFAULT_HEIGHT;
+    static constexpr int listTop = 101, listRowH = 43, visibleRows = 4;
+    // A panel's heading and the small text beside it stand on one baseline.
+    static constexpr int headingY = top + 10, smallY = headingY + capHeight[1] - capHeight[0];
+    // The response plot has a sample for every LCD pixel across it: each column is the filter's own gain at that
+    // column's frequency, 20 Hz at the left edge and 20 kHz at the right.
+    static constexpr int plotX = cubeW + 15, plotFloor = 244, plotHeight = 78, depthX = 56, depthY = 59;
+    static constexpr int plotWidth = scopeW - plotX - depthX - 10, plotCols = plotWidth + 1;
+    static constexpr int maxRow = 81; // a response may rise 4 % of the plot's height above dbHigh
+    // The page's own figures the plot is drawn to, for the tests.
+    static constexpr float dbLow = Screen::dbLow, dbHigh = Screen::dbHigh;
+    static constexpr int slices = Screen::slices, pageCols = Screen::cols;
     enum class Target
     {
         none,
@@ -177,6 +225,75 @@ struct Editor
     std::array<uint32_t, 6> lastIds{};
     std::array<float, 6> lastValues{};
     wordmark::Plate logo{};
+
+    // The responses as rows above each slice's base line, worked out once when the page makes a slice
+    // (Screen::ResponseSink), so a paint only places them.
+    const Screen *source = nullptr;
+    float columnRate = 0.f;
+    std::array<double, plotCols> columnT{};  // tan(pi f / rate) of each column
+    std::array<double, maxRow> rowPower{};   // the power ratio at which a response reaches row 1, 2, ...
+    float gainLevel[2] = {0.f, 0.f};         // the last level in dB of the left and the right channel,
+    double gain[2] = {1., 1.};               // and each as a power ratio
+    uint8_t timeRows[Screen::slices][plotCols]{}, rightRows[plotCols]{};
+    uint8_t morphRows[Screen::morphSlices][plotCols]{};
+    int ownHead = -1, ownCount = 0;          // the newest waterfall slice held here, and how many in a row
+    uint32_t morphHave = 0;                  // MORPH view's slices held here, a bit each
+
+    Editor()
+    {
+        // Row k is reached where the rounded height is k: at k - 1/2 rows above dbLow.
+        for (int k = 1; k <= maxRow; ++k)
+            rowPower[k - 1] =
+                std::pow(10., (Screen::dbLow + (k - .5) * (Screen::dbHigh - Screen::dbLow) / plotHeight) / 10.);
+    }
+
+    // How many rows above its base line a power ratio is drawn: the thresholds it has reached.
+    int rowOf(double power) const
+    {
+        int low = 0, high = maxRow;
+        while (low < high)
+        {
+            const int mid = (low + high) / 2;
+            if (power >= rowPower[mid])
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        return low;
+    }
+
+    void rowsOf(const Design &d, float level, int channel, uint8_t *rows)
+    {
+        if (source != nullptr && source->rate != columnRate)
+        {
+            columnRate = source->rate;
+            for (int i = 0; i < plotCols; ++i)
+                columnT[i] = tanOf(20.f * std::pow(1000.f, (float)i / plotWidth), columnRate);
+        }
+        if (level != gainLevel[channel])
+        {
+            gainLevel[channel] = level;
+            gain[channel] = std::pow(10., (double)level / 10.);
+        }
+        for (int i = 0; i < plotCols; ++i)
+            rows[i] = (uint8_t)rowOf(responsePowerAt(d, columnT[i]) * gain[channel]);
+    }
+
+    void timeSlice(int index, const Design &d, float level) override
+    {
+        ownCount = index == (ownHead + 1) % Screen::slices ? std::min(ownCount + 1, (int)Screen::slices) : 1;
+        ownHead = index;
+        rowsOf(d, level, 0, timeRows[index]);
+    }
+    void rightChannel(const Design &d, float level) override
+    {
+        rowsOf(d, level, 1, rightRows);
+    }
+    void morphSlice(int index, const Design &d, float level) override
+    {
+        rowsOf(d, level, 0, morphRows[index]);
+        morphHave |= 1u << index;
+    }
 
     void drawLogo(const Canvas &c, int frame)
     {
@@ -197,7 +314,8 @@ struct Editor
             const bool active = i == screen.groupIndex();
             c.box(x, 6, tabW - 3, 42, active ? cyan : face);
             const char *name = screen.groupName(i);
-            c.text(x + (tabW - 3 - Canvas::width(name, 1)) / 2, 18, x + tabW - 4, name, active ? bg : muted, 1);
+            c.text(x + (tabW - 3 - Canvas::width(name, 1)) / 2, centred(6, 42, 1), x + tabW - 4, name,
+                   active ? bg : muted, 1);
         }
     }
 
@@ -249,15 +367,15 @@ struct Editor
         c.disc(p, 9, 0xff15435b);
         c.disc(p, 5, cyan);
         c.disc(p, 2, white);
-        c.text(12, top + 9, cubeW, "Morph space", white, 1);
+        c.text(12, headingY, cubeW, "Morph space", white, 1);
         char sequence[32];
         screen.sequenceStatus(sequence, sizeof sequence, 14);
-        c.text(std::max(105, cubeW - 9 - Canvas::width(sequence, 0)), top + 12, cubeW - 5, sequence, muted, 0);
+        c.text(std::max(105, cubeW - 9 - Canvas::width(sequence, 0)), smallY, cubeW - 5, sequence, muted, 0);
         const char *axes[] = {"M", "F", screen.drives ? "D" : "T"};
         for (int i = 0; i < 3; ++i)
         {
             const int x = 12 + i * 66, mid = x + 32, y = top + 39;
-            const int delta = (int)std::lround(17 * std::clamp(screen.controlNow[i], -1.f, 1.f));
+            const int delta = roundInt(17 * std::clamp(screen.controlNow[i], -1.f, 1.f));
             c.text(x, y - 4, x + 14, axes[i], muted, 0);
             c.box(mid - 18, y, 37, 2, border);
             c.box(std::min(mid, mid + delta), y, std::max(1, std::abs(delta)), 2, violet);
@@ -275,24 +393,24 @@ struct Editor
 
     void response(const Canvas &c, const Screen &screen) const
     {
-        constexpr int x = cubeW + 15, floor = 244, height = 78, depthX = 56, depthY = 59;
-        constexpr int width = scopeW - x - depthX - 10;
+        constexpr int x = plotX, floor = plotFloor, width = plotWidth;
         const bool landscape = screen.morphView() && screen.groupIndex() == Screen::cubeGroup;
-        c.text(x, top + 9, scopeW, "Filter response", white, 1);
+        c.text(x, headingY, scopeW, "Filter response", white, 1);
         const char *mode = landscape ? "MORPH" : "TIME";
         const int chip = Canvas::width(mode, 0) + 14;
-        c.box(scopeW - chip - 7, top + 7, chip, 21, selected);
-        c.text(scopeW - chip, top + 12, scopeW - 7, mode, violet, 0);
+        c.box(scopeW - chip - 7, smallY - 6, chip, 21, selected);
+        c.text(scopeW - chip, smallY, scopeW - 7, mode, violet, 0);
         const char *meterNames[] = {"IN", "DIST", "OUT"};
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0, left = x; i < 3; ++i)
         {
-            const int left = x + i * 85, w = 46, bar = left + 31;
-            c.text(left, top + 31, bar - 1, meterNames[i], muted, 0);
+            // Each pair of bars follows its own name at one distance.
+            const int w = 46, bar = left + Canvas::width(meterNames[i], 0) + 6;
+            c.text(left, top + 31, bar, meterNames[i], muted, 0);
             for (int ch = 0; ch < 2; ++ch)
             {
                 const float peak = screen.meter[2 * i + ch];
                 const float scale = i == 1 ? peak / 3.f : (peak > 0.f ? (20.f * std::log10(peak) + 48.f) / 54.f : 0.f);
-                const int active = (int)std::lround(w * std::clamp(scale, 0.f, 1.f));
+                const int active = roundInt(w * std::clamp(scale, 0.f, 1.f));
                 const int y = top + 32 + ch * 5;
                 c.box(bar, y, w, 3, border);
                 const auto color =
@@ -300,6 +418,7 @@ struct Editor
                            : (peak > 1.f ? Screen::red : (scale > 42.f / 54.f ? Screen::yellow : Screen::green));
                 c.box(bar, y, active, 3, color);
             }
+            left = bar + w + 12;
         }
         for (float u : {.233f, .566f, .900f, 1.f})
             c.line({x + width * u, floor}, {x + width * u + depthX, floor - depthY}, grid);
@@ -309,58 +428,50 @@ struct Editor
         // Before history fills, extend the oldest response back to the horizon at its held setting.
         std::array<int, scopeW> horizon;
         horizon.fill(floor + 1);
-        auto responseY = [&](const float *db, int i, int base)
+        auto slice = [&](const uint8_t *rows, float depth, Ink ink, Ink fill)
         {
-            const float fi = (float)i * (Screen::cols - 1) / width;
-            const int a = (int)fi, b = std::min(a + 1, Screen::cols - 1);
-            const float v = db[a] + (db[b] - db[a]) * (fi - a);
-            return base - (int)std::lround(
-                              height * std::clamp((v - Screen::dbLow) / (Screen::dbHigh - Screen::dbLow), 0.f, 1.04f));
-        };
-        auto slice = [&](const float *db, float depth, Ink ink, Ink fill)
-        {
-            const int ox = x + (int)std::lround(depth * depthX), base = floor - (int)std::lround(depth * depthY);
-            int prev = responseY(db, 0, base);
+            const int ox = x + roundInt(depth * depthX), base = floor - roundInt(depth * depthY);
+            int prev = base - rows[0];
             for (int i = 0; i <= width; ++i)
             {
-                const int col = ox + i, y = responseY(db, i, base), limit = horizon[col];
+                const int col = ox + i, y = base - rows[i], limit = horizon[col];
                 const int begin = std::min(y, prev), end = std::min(limit, std::max(y, prev) + 1);
-                for (int row = y + 1; row < std::min(limit, base + 1); ++row)
-                    c.s.pixels[row * c.s.stride + col] = fill;
+                uint32_t *px = c.s.pixels + col;
+                for (int row = y + 1, stop = std::min(limit, base + 1); row < stop; ++row)
+                    px[row * c.s.stride] = fill;
                 for (int row = begin; row < end; ++row)
-                    c.s.pixels[row * c.s.stride + col] = ink;
+                    px[row * c.s.stride] = ink;
                 horizon[col] = std::min(limit, begin);
                 prev = y;
             }
         };
         if (landscape)
         {
-            bool drewCurrent = false;
+            bool drewCurrent = ownCount == 0;
             for (int i = 0; i < Screen::morphSlices; ++i)
             {
                 const float t = (float)i / (Screen::morphSlices - 1);
                 if (!drewCurrent && screen.pointL.x <= t)
                 {
-                    slice(screen.sliceDb[screen.sliceHead], screen.pointL.x, white, hdui::mix(bg, cyan, 70));
+                    slice(timeRows[ownHead], screen.pointL.x, white, hdui::mix(bg, cyan, 70));
                     drewCurrent = true;
                 }
                 const auto ink = screen.sliceInk(.25f + .75f * t, hdui::mix(cyan, muted, 128));
-                slice(screen.morphDb[i], t, ink, hdui::mix(bg, ink, 22));
+                slice(morphRows[i], t, ink, hdui::mix(bg, ink, 22));
             }
         }
-        else if (screen.sliceCount)
+        else if (ownCount)
         {
             for (int age = 0; age < Screen::slices; ++age)
             {
                 const float t = (float)age / (Screen::slices - 1);
-                const int index =
-                    (screen.sliceHead - std::min(age, screen.sliceCount - 1) + Screen::slices) % Screen::slices;
+                const int index = (ownHead - std::min(age, ownCount - 1) + Screen::slices) % Screen::slices;
                 const auto ink = screen.sliceInk(t, cyan);
-                slice(screen.sliceDb[index], t, ink, hdui::mix(bg, ink, age == 0 ? 40 : 22));
+                slice(timeRows[index], t, ink, hdui::mix(bg, ink, age == 0 ? 40 : 22));
             }
             if (screen.splitNow)
                 for (int i = 0; i <= width; i += 2)
-                    c.pixel(x + i, responseY(screen.rightDb, i, floor), magenta, 256);
+                    c.pixel(x + i, floor - rightRows[i], magenta, 256);
         }
         for (int i = 0; i < 3; ++i)
         {
@@ -404,68 +515,107 @@ struct Editor
         }
     }
 
-    void list(const Canvas &c, Screen &s) const
+    // What a list page shows, gathered before it is drawn: a list that reads the same is not drawn again.
+    struct Row
     {
-        const bool seq = s.groupIndex() == Screen::seqGroup;
+        char label[16], value[64];
+        bool here, editing, playing;
+    };
+    struct ListView
+    {
+        char heading[64], page[16];
+        int count, shown;
+        bool seq;
+        Row row[visibleRows];
+    };
+
+    ListView shown{};       // what the list panel shows now,
+    bool showsList = false; // if it shows a list at all
+
+    static void gather(Screen &s, ListView &view)
+    {
+        std::memset(&view, 0, sizeof view); // the padding too: views are compared byte for byte
+        view.seq = s.groupIndex() == Screen::seqGroup;
         const int q = s.sequenceNow(), count = rowCount(s), first = firstRow(s);
-        char heading[64];
-        if (seq && q)
-            std::snprintf(heading, sizeof heading, "%s", sequenceChoices[q]);
-        else
-            std::snprintf(heading, sizeof heading, "%s", seq ? "Sequence" : s.groupName(s.current));
-        c.text(12, top + 10, cubeW - 44, heading, white, 1);
+        view.count = count;
+        std::snprintf(view.heading, sizeof view.heading, "%s",
+                      view.seq ? (q ? sequenceChoices[q] : "Sequence") : s.groupName(s.current));
         if (!count)
-        {
-            c.text(12, 151, cubeW, "Sequence off", white, 2);
-            c.text(12, 187, cubeW, "K1 selects sequence", muted, 1);
             return;
-        }
-        char page[16];
-        std::snprintf(page, sizeof page, "%d/%d", cursor(s) + 1, count);
-        c.text(cubeW - 10 - Canvas::width(page, 0), top + 13, cubeW, page, violet, 0);
+        std::snprintf(view.page, sizeof view.page, "%d/%d", cursor(s) + 1, count);
         for (int i = 0; i < visibleRows && i + first < count; ++i)
         {
-            const int row = first + i, y = listTop + i * listRowH;
-            const bool here = row == cursor(s);
-            c.box(5, y, cubeW - 10, listRowH - 3, here ? selected : face);
-            if (here)
-                c.box(5, y, 3, listRowH - 3, cyan);
-            const bool editing = here && (seq ? s.seqEditing() : s.isEditing());
-            if (editing)
-            {
-                c.box(5, y, cubeW - 10, 2, violet);
-                c.box(5, y + listRowH - 5, cubeW - 10, 2, violet);
-                c.box(cubeW - 7, y, 2, listRowH - 3, violet);
-            }
-            char value[64]{};
-            if (seq)
+            auto &r = view.row[view.shown++];
+            const int row = first + i;
+            r.here = row == cursor(s);
+            r.editing = r.here && (view.seq ? s.seqEditing() : s.isEditing());
+            if (view.seq)
             {
                 const int len = count - 2;
                 if (row < len)
-                    s.choiceText(here && s.editingStep ? s.choices[s.choice] : s.store.step(q, row), value,
-                                 sizeof value);
+                {
+                    s.choiceText(r.here && s.editingStep ? s.choices[s.choice] : s.store.step(q, row), r.value,
+                                 sizeof r.value);
+                    std::snprintf(r.label, sizeof r.label, "%02d", row + 1);
+                }
                 else
-                    std::snprintf(value, sizeof value, "%s",
+                    std::snprintf(r.value, sizeof r.value, "%s",
                                   row == len ? (len == maxSteps ? "Sequence full" : "+ Add step")
                                              : (s.seqRestoreArmed ? "Confirm restore" : "Restore"));
-                char idx[12]{};
-                if (row < len)
-                    std::snprintf(idx, sizeof idx, "%02d", row + 1);
-                const bool playing = s.feed.sequence.load(std::memory_order_relaxed) == q &&
-                                     s.feed.step.load(std::memory_order_relaxed) == row;
-                c.text(14, y + 11, 42, idx, playing ? cyan : muted, 1);
-                c.text(42, y + 10, cubeW - 8, value, here ? white : muted, 1);
+                r.playing = s.feed.sequence.load(std::memory_order_relaxed) == q &&
+                            s.feed.step.load(std::memory_order_relaxed) == row;
             }
             else
             {
                 const auto &f = s.group().fields[row];
                 hdui::Value v;
                 s.read(f.id, v);
+                std::snprintf(r.label, sizeof r.label, "%s", f.label);
+                std::snprintf(r.value, sizeof r.value, "%s", v.text);
+            }
+        }
+    }
+
+    void list(const Canvas &c, const ListView &view) const
+    {
+        c.text(12, headingY, cubeW - 44, view.heading, white, 1);
+        if (!view.count)
+        {
+            c.text(12, 151, cubeW, "Sequence off", white, 2);
+            c.text(12, 187, cubeW, "K1 selects sequence", muted, 1);
+            return;
+        }
+        c.text(cubeW - 10 - Canvas::width(view.page, 0), smallY, cubeW, view.page, violet, 0);
+        for (int i = 0; i < view.shown; ++i)
+        {
+            const auto &r = view.row[i];
+            const int y = listTop + i * listRowH, h = listRowH - 3;
+            c.box(5, y, cubeW - 10, h, r.here ? selected : face);
+            if (r.here)
+                c.box(5, y, 3, h, cyan);
+            if (r.editing)
+            {
+                c.box(5, y, cubeW - 10, 2, violet);
+                c.box(5, y + h - 2, cubeW - 10, 2, violet);
+                c.box(cubeW - 7, y, 2, h, violet);
+            }
+            if (view.seq)
+            {
+                const int ty = centred(y, h, 1);
+                c.text(14, ty, 42, r.label, r.playing ? cyan : muted, 1);
+                c.text(42, ty, cubeW - 8, r.value, r.here ? white : muted, 1);
+            }
+            else
+            {
+                // A value too long to stand beside its label goes under it; either way the row is centred.
                 const int left = 13, right = cubeW - 11;
-                const int valueX = right - Canvas::width(v.text, 0);
-                const bool stacked = valueX < left + Canvas::width(f.label, 0) + 6;
-                c.text(left, y + (stacked ? 3 : 12), right, f.label, here ? white : muted, 0);
-                c.text(std::max(left, valueX), y + (stacked ? 22 : 12), right, v.text, here ? cyan : muted, 0);
+                const int valueX = right - Canvas::width(r.value, 0);
+                const bool stacked = valueX < left + Canvas::width(r.label, 0) + 6;
+                const int ty = centred(y, h, 0), gap = 6;
+                const int upper = y + (h - 2 * capHeight[0] - gap) / 2;
+                c.text(left, stacked ? upper : ty, right, r.label, r.here ? white : muted, 0);
+                c.text(std::max(left, valueX), stacked ? upper + capHeight[0] + gap : ty, right, r.value,
+                       r.here ? cyan : muted, 0);
             }
         }
     }
@@ -475,13 +625,13 @@ struct Editor
         int rows = 3;
         while (rows > 1 && paramIndex(ids[2 * rows - 1]) < 0 && paramIndex(ids[2 * rows - 2]) < 0)
             --rows;
-        return (285 - top + 1) / rows;
+        return (bottom - top + 1) / rows;
     }
 
     void cards(const Canvas &c, const std::array<uint32_t, 6> &ids, const std::array<float, 6> &v) const
     {
         const int h = controlHeight(ids.data());
-        c.box(controlsX, top, 780 - controlsX, 285 - top, bg);
+        c.box(controlsX, top, SIXTEEN_SCREEN_DEFAULT_WIDTH - controlsX, bottom - top, bg);
         for (int i = 0; i < 6; ++i)
         {
             const int n = paramIndex(ids[i]);
@@ -495,13 +645,14 @@ struct Editor
             const Ink accent = i < 3 ? cyan : violet;
             char value[64]{};
             formatParam(param, v[i], value, sizeof value);
-            const int labelSize = Canvas::width(param.name, 1) <= w - 13 ? 1 : 0;
-            c.text(x + 9, y + 8, x + w - 4, param.name, muted, labelSize);
+            // The longest name fits at this size when it may run to two pixels from the card's edge.
+            const int labelSize = Canvas::width(param.name, 1) <= w - 11 ? 1 : 0;
+            c.text(x + 9, y + 8, x + w - 2, param.name, muted, labelSize);
             const int size = Canvas::width(value, 2) <= w - 16 ? 2 : 1;
             c.text(x + 9, y + h / 2 - 8, x + w - 4, value, white, size);
             const int length = w - 22;
             const float t = std::clamp((v[i] - param.min) / (param.max - param.min), 0.f, 1.f);
-            const int thumb = x + 10 + (int)std::lround(t * length), center = x + 10 + length / 2;
+            const int thumb = x + 10 + roundInt(t * length), center = x + 10 + length / 2;
             const bool bipolar = param.min < 0 && param.max == -param.min;
             const int start = bipolar ? center : x + 10;
             c.box(x + 10, y + h - 15, length + 1, 2, border);
@@ -583,8 +734,12 @@ struct Editor
         const bool drewLogo = layout || frame != lastFrame;
         if (drewLogo)
             drawLogo(c, frame);
+        bool drewLeft = false;
         if (graph)
         {
+            // The page hands each new response to this editor while it is being brought up to date.
+            source = &s;
+            s.responseSink = this;
             s.update(host.nowMs);
             if (s.sequenceNow() != s.seqShown)
             {
@@ -594,13 +749,32 @@ struct Editor
             }
             s.seqCursor = std::clamp(s.seqCursor, 0, std::max(0, s.store.length(s.seqShown) + 1));
             if (s.morphView() && group == Screen::cubeGroup)
+            {
+                if (morphHave != (1u << Screen::morphSlices) - 1u)
+                    s.morphCube = std::numeric_limits<int>::min(); // not all held here yet: work every one out
                 s.updateMorphSlices();
-            c.box(0, top, scopeW, 285 - top, face);
-            c.box(cubeW, top + 7, 1, 285 - top - 14, border);
-            if (group == Screen::cubeGroup)
-                cube(c, s);
-            else
-                list(c, s);
+            }
+            s.responseSink = nullptr;
+
+            // The cube moves with every frame of sound. A list is drawn again only when it reads differently.
+            const bool listPage = group != Screen::cubeGroup;
+            ListView view;
+            if (listPage)
+                gather(s, view);
+            drewLeft = !listPage || controls || asked || !showsList || std::memcmp(&view, &shown, sizeof view) != 0;
+            if (listPage)
+                std::memcpy(&shown, &view, sizeof view);
+            showsList = listPage;
+            if (drewLeft)
+            {
+                c.box(0, top, cubeW + 1, bottom - top, face);
+                c.box(cubeW, top + 7, 1, bottom - top - 14, border);
+                if (listPage)
+                    list(c, view);
+                else
+                    cube(c, s);
+            }
+            c.box(cubeW + 1, top, scopeW - cubeW - 1, bottom - top, face);
             response(c, s);
             s.drew(host);
         }
@@ -622,7 +796,10 @@ struct Editor
             if (drewLogo)
                 rects[count++] = logoRect;
             if (graph)
-                rects[count++] = {0, (int16_t)top, (uint16_t)scopeW, (uint16_t)(SIXTEEN_SCREEN_DEFAULT_HEIGHT - top)};
+            {
+                const int16_t x = drewLeft ? 0 : cubeW + 1;
+                rects[count++] = {x, (int16_t)top, (uint16_t)(scopeW - x), (uint16_t)(bottom - top)};
+            }
             if (drewCards)
                 rects[count++] = {(int16_t)controlsX, (int16_t)top,
                                   (uint16_t)(SIXTEEN_SCREEN_DEFAULT_WIDTH - controlsX),
