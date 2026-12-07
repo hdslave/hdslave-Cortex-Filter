@@ -38,6 +38,8 @@ struct Feed
     std::atomic<float> env { 0.0f }, rate { 48000.0f };
     std::atomic<double> lfo { 0.0 };
     std::atomic<bool> split { false };
+    // An audio block identifies the preset or saved state it rendered. A load can happen while it is running.
+    std::atomic<uint32_t> presetRevision { 0 }, audioPresetRevision { 0 };
     std::atomic<int> slot { 1 }, sequence { 0 }, step { 0 }, mode { 0 }, fade { unityFade };
     std::atomic<uint32_t> triggers { 0 };
     std::atomic<bool> drives { false };
@@ -196,6 +198,12 @@ public:
         return true;
     }
 
+    void presetLoaded()
+    {
+        lastUpdateMs = 0; // the next paint can have the same timestamp as the one before the load
+        feed.presetRevision.fetch_add (1, std::memory_order_release);
+    }
+
     // The audio thread's news and the animation's step, before each paint.
     void update (uint64_t nowMs)
     {
@@ -207,7 +215,9 @@ public:
         const uint32_t blocks = feed.blocks.load (std::memory_order_acquire);
         if (blocks != seenBlocks)
             seenBlocks = blocks, lastBlockMs = nowMs, heard = true;
-        live = heard && nowMs - lastBlockMs < liveMs;
+        const uint32_t presetRevision = feed.presetRevision.load (std::memory_order_relaxed);
+        live = heard && nowMs - lastBlockMs < liveMs
+               && feed.audioPresetRevision.load (std::memory_order_acquire) == presetRevision;
         if (lastUpdateMs != 0 && live)
             swayMs += std::min<uint64_t> (nowMs - lastUpdateMs, 100);
         const uint64_t since = lastUpdateMs == 0 ? 0 : std::min<uint64_t> (nowMs - lastUpdateMs, 200);
@@ -231,9 +241,8 @@ public:
             meter[m] = live ? std::max (peak, meter[m] * fall) : 0.0f;
         }
 
-        // Where the filter is: as the sound has it while it runs; otherwise from the knobs and the filter heard (the
-        // sound is asleep and hears no knob: this is where it will start).
-        slotNow = feed.slot.load (std::memory_order_relaxed);
+        // At rest the cube previews the selected filter. During playback it follows the sounding sequencer step.
+        slotNow = live ? feed.slot.load (std::memory_order_relaxed) : editSlot();
         if (live)
         {
             pointL = { feed.l[0].load (std::memory_order_relaxed), feed.l[1].load (std::memory_order_relaxed), feed.l[2].load (std::memory_order_relaxed) };

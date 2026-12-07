@@ -373,6 +373,7 @@ void setAll (Plugin& p, const float* values)
             p.values[i].store (values[i], std::memory_order_relaxed);
     showFilter (p, editSlot (p), false);
     p.mainChanged.store (true, std::memory_order_release);
+    p.screen.presetLoaded();
     if (! p.active) // not processing: the engine takes them now; otherwise at the next block
         for (uint32_t i = 0; i < paramCount; ++i)
             p.applied[i] = p.values[i].load (std::memory_order_relaxed), p.engine.set (paramTable[i].id, p.applied[i]);
@@ -741,6 +742,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     p.steadyNext = steady >= 0 && steady <= INT64_MAX - (int64_t) frames ? steady + (int64_t) frames : -1;
 
     // Values the main thread changed (a state loaded while playing, the page): looked through only when it wrote some.
+    const uint32_t presetRevision = p.feed.presetRevision.load (std::memory_order_acquire);
     const bool mainSet = p.mainChanged.exchange (false, std::memory_order_acquire);
     if (mainSet)
         for (uint32_t i = 0; i < paramCount; ++i)
@@ -870,6 +872,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
                      std::max (meters[0], meters[1]) > 0.000001f ||
                      std::max (meters[4], meters[5]) > 0.000001f))
         p.feed.audibleBlocks.fetch_add (1, std::memory_order_release);
+    p.feed.audioPresetRevision.store (presetRevision, std::memory_order_release);
     p.feed.blocks.fetch_add (1, std::memory_order_release);
     p.feed.frames.fetch_add (frames, std::memory_order_release);
     p.commands.tick (frames);

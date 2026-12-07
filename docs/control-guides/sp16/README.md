@@ -14,7 +14,7 @@ Interface version **0.3.9**. Tap a tab. On list pages, turn SELECT through the r
 | Control | What it does |
 | --- | --- |
 | Cube | Drag horizontally for Morph and vertically for Frequency. |
-| Current filter | The slot and name identify the response being edited. |
+| Current filter | Loading a preset shows its selected filter immediately. During playback the name follows the sounding filter, including sequence steps. |
 | Response history | Tap the plot to switch between the history and landscape views. |
 | Page tabs | Open Filter to edit a slot, Seq for a sequence, or LFO and Env for modulation. |
 | Encoder cards | Six touch cards follow encoders 1–6 in reading order across each row. |

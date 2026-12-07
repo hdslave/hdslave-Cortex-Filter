@@ -1758,6 +1758,59 @@ void testSixteenScreen (const std::string& folder)
     CHECK (same);
 }
 
+// A preset or project may be loaded between paints without the host running another audio block.
+void testSixteenPresetCaption()
+{
+    Instance a;
+    const auto* ext = static_cast<const sixteen_plugin_screen_v1_t*> (a.plugin->get_extension (a.plugin, SIXTEEN_EXT_SCREEN_V1));
+    CHECK (ext != nullptr);
+    if (ext == nullptr)
+        return;
+    std::vector<uint32_t> pixels (SIXTEEN_SCREEN_V1_WIDTH * SIXTEEN_SCREEN_V1_HEIGHT);
+    sixteen_screen_surface_v1_t surf {};
+    surf.width = surf.stride = SIXTEEN_SCREEN_V1_WIDTH;
+    surf.height = SIXTEEN_SCREEN_V1_HEIGHT;
+    surf.pixels = pixels.data();
+    surf.now_ms = 1000;
+    auto caption = [&] {
+        CHECK (ext->render (a.plugin, &surf, true));
+        std::vector<uint32_t> text;
+        for (int y = 259; y < 279; ++y)
+        {
+            const auto row = pixels.begin() + y * surf.stride;
+            text.insert (text.end(), row + 12, row + 211);
+        }
+        return text;
+    };
+
+    // Use the rendered bank names as references, including the first sequenced filter of Acid Steps.
+    a.setup ({{"Filter", 10}});
+    const auto acidTwins = caption();
+    a.setup ({{"Filter", 3}});
+    surf.now_ms += 40;
+    const auto vowels = caption();
+    a.setup ({{"Filter", 17}});
+    surf.now_ms += 40;
+    const auto deepAcid = caption();
+    CHECK (vowels != deepAcid);
+
+    CHECK (a.loadPreset ("talking-loop"));
+    CHECK (caption() == vowels); // first paint at the same timestamp, with the previous block still recent
+    Memory saved;
+    CHECK (a.state->save (a.plugin, &saved.out));
+    CHECK (a.loadPreset ("acid-sequence"));
+    CHECK (a.value ("Filter") == 10);
+    CHECK (caption() == acidTwins && acidTwins != deepAcid);
+    a.played = 0;
+    a.run (impulse (2048, 0.1f), 128);
+    surf.now_ms += 40;
+    CHECK (caption() == deepAcid); // the sounding step is F17 even though the Filter control is F10
+    CHECK (a.state->load (a.plugin, &saved.in));
+    CHECK (caption() == vowels);
+    surf.now_ms += 2000;
+    CHECK (caption() == vowels); // stays correct with the transport stopped
+}
+
 // sp16plugins SPEC 0.2: clap.remote-controls (12 pages), org.sixteen.screen/2 dirty rectangles,
 // suggest_page, request_redraw coalescing, optional clap.timer-support, and paired touch gestures.
 void testSixteenScreenV2AndRemoteControls ()
@@ -2090,6 +2143,7 @@ int main (int argc, char** argv)
     testScreen (folder);
     testFxStrip (folder);
     testSixteenScreen (folder);
+    testSixteenPresetCaption();
     testSixteenScreenV2AndRemoteControls ();
     testSixteenSaveMarks();
     entry->deinit();
