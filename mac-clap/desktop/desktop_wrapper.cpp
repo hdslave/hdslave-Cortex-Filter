@@ -467,6 +467,8 @@ void drainUiAndMidiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const c
     merged.reset (in);
 
     // 1. The panel's edits: to the inner plug-in, and to the host with their gestures (automation, Last Tweaked).
+    //    A value made before the last state or preset load is dropped: the load replaced it. Its gesture's begin and
+    //    end still go out, so the host's brackets stay whole.
     UiParamEvent uev {};
     while (dp.uiToAudio.pop (uev))
     {
@@ -478,7 +480,7 @@ void drainUiAndMidiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const c
             merged.addInjectedNote (0, true, (int16_t) uev.paramId, uev.value);
         else if (uev.kind == UiEventKind::NoteOff)
             merged.addInjectedNote (0, false, (int16_t) uev.paramId, uev.value);
-        else
+        else if (uev.generation == dp.editGeneration.load (std::memory_order_acquire))
         {
             merged.addInjected (0, uev.paramId, uev.value);
             out.pushParamValue (0, uev.paramId, uev.value);
@@ -668,7 +670,10 @@ bool CLAP_ABI wrapStateLoad (const clap_plugin_t* p, const clap_istream_t* strea
         {
             MemIStream innerIn { raw.data() + 12, innerSize, 0 };
             clap_istream_t memIn { &innerIn, MemIStream::readCb };
-            if (!dp.innerState->load (dp.inner, &memIn))
+            const uint32_t before = dp.beginLoad();
+            const bool loaded = dp.innerState->load (dp.inner, &memIn);
+            dp.endLoad (before, loaded);
+            if (!loaded)
                 return false;
 
             const size_t ccOffset = size_t (12) + innerSize;
@@ -687,7 +692,9 @@ bool CLAP_ABI wrapStateLoad (const clap_plugin_t* p, const clap_istream_t* strea
     // Raw MPC state fallback
     MemIStream innerIn { raw.data(), raw.size(), 0 };
     clap_istream_t memIn { &innerIn, MemIStream::readCb };
+    const uint32_t before = dp.beginLoad();
     bool ok = dp.innerState->load (dp.inner, &memIn);
+    dp.endLoad (before, ok);
     if (ok)
         dp.markAllDirty();
     return ok;
@@ -700,7 +707,9 @@ bool CLAP_ABI wrapPresetLoadFromLocation (const clap_plugin_t* p, uint32_t locat
 {
     auto& dp = of (p);
     if (!dp.innerPresetLoad) return false;
+    const uint32_t before = dp.beginLoad();
     bool ok = dp.innerPresetLoad->from_location (dp.inner, locationKind, location, loadKey);
+    dp.endLoad (before, ok);
     if (ok)
         dp.markAllDirty();
     return ok;
@@ -1065,8 +1074,25 @@ double debugMsPerRender (const clap_plugin_t* p, int w, int h, int scale)
     dp.ui->update (nowMs());
     return dp.ui->lastRenderMs();
 }
+void debugPanelSet (const clap_plugin_t* p, clap_id id, double value)
+{
+    auto& dp = of (p);
+    dp.setValueOnce (dp.findParamIndex (id), value);
+}
+const char* debugPresetKey (const clap_plugin_t* p, int index)
+{
+    auto& dp = of (p);
+    return index >= 0 && index < int (dp.presets.size()) ? dp.presets[size_t (index)].loadKey.c_str() : nullptr;
+}
+clap_id debugUiHoverParam (const clap_plugin_t* p)
+{
+    auto& dp = of (p);
+    const int index = dp.ui ? dp.ui->hoverParam() : -1;
+    return index >= 0 && index < int (dp.params.size()) ? dp.params[size_t (index)].id : CLAP_INVALID_ID;
+}
 const hdslave_desktop_debug_api_t kDebugApi {
-    1, debugUiOpen, debugUiClose, debugUiRender, debugUiMouse, debugPresetCount, debugPresetLoad, debugMsPerRender
+    2, debugUiOpen, debugUiClose, debugUiRender, debugUiMouse, debugPresetCount, debugPresetLoad, debugMsPerRender,
+    debugPanelSet, debugPresetKey, debugUiHoverParam
 };
 
 const void* CLAP_ABI wrapGetExtension (const clap_plugin_t* p, const char* id)
@@ -1280,7 +1306,7 @@ std::string DesktopPlugin::formatParamValue (clap_id id, double value) const
 
 void DesktopPlugin::enqueue (UiEventKind kind, clap_id id, double value)
 {
-    uiToAudio.push ({ kind, id, value });
+    uiToAudio.push ({ kind, id, value, editGeneration.load (std::memory_order_relaxed) });
     // When the audio thread is actively running process(), it drains uiToAudio on the very next audio block;
     // avoid spamming request_flush() mid-stream (which can trigger concurrent main-thread flush in some hosts).
     const bool audioTicking = processing.load (std::memory_order_acquire)
@@ -1338,15 +1364,31 @@ void DesktopPlugin::setValueOnce (int index, double value)
     endEdit (index);
 }
 
+uint32_t DesktopPlugin::beginLoad()
+{
+    return editGeneration.fetch_add (1, std::memory_order_acq_rel);
+}
+
+void DesktopPlugin::endLoad (uint32_t before, bool loaded)
+{
+    // Nothing is queued while the load runs (this thread), so the edits stamped `before` are the ones it held back.
+    if (!loaded)
+        editGeneration.store (before, std::memory_order_release);
+    else if (ui)
+        ui->cancelPointer();
+}
+
 bool DesktopPlugin::loadPresetByIndex (int idx)
 {
     if (!innerPresetLoad || idx < 0 || idx >= int (presets.size()))
         return false;
     resolveHostExtensions();
+    const uint32_t before = beginLoad();
     inInternalPresetLoad = true;
     const bool ok = innerPresetLoad->from_location (inner, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN,
                                                     nullptr, presets[size_t (idx)].loadKey.c_str());
     inInternalPresetLoad = false;
+    endLoad (before, ok);
     if (ok)
     {
         currentPresetIndex = idx;

@@ -943,6 +943,22 @@ void PanelUI::rotate (float x, float y, float degrees)
     wheel (x, y, 0.0f, degrees * 0.25f, true, 0);
 }
 
+void PanelUI::cancelPointer()
+{
+    endWheelGesture();
+    if (drag_ != Drag::Param1D && drag_ != Drag::Param2D && drag_ != Drag::ParamAbsolute && drag_ != Drag::BitPaint)
+        return;
+    if (dragParam_ >= 0)
+        p_->endEdit (dragParam_);
+    if (dragParamY_ >= 0 && (drag_ == Drag::Param2D || drag_ == Drag::ParamAbsolute))
+        p_->endEdit (dragParamY_);
+    drag_ = Drag::None;
+    dragTile_ = -1;
+    dragParam_ = -1;
+    dragParamY_ = -1;
+    dragSpot_ = {};
+}
+
 void PanelUI::mouseExit()
 {
     hoverItem_ = Item::Count;

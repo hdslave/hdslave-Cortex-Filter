@@ -68,6 +68,12 @@ public:
     void mouseUp (float x, float y, int button, uint32_t mods);
     void wheel (float x, float y, float dx, float dy, bool precise, uint32_t mods);
     void rotate (float x, float y, float degrees);
+    // A state or preset load replaced the values: a parameter drag or wheel turn that began before it ends here, as a
+    // release would, so its next move does not write a value worked out from before the load over the loaded one. A
+    // pad held under the pointer keeps playing until its release.
+    void cancelPointer();
+    // The one parameter under the pointer after a move (none over a two-axis field). Test hook.
+    int hoverParam() const { return hoverSpot_.param_id_y == CLAP_INVALID_ID ? hoverParam_ : -1; }
     void mouseExit();
     bool key (int k);
 

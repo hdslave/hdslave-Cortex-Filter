@@ -27,6 +27,10 @@ typedef struct hdslave_desktop_debug_api
     int (*preset_count) (const clap_plugin_t* plugin);
     bool (*preset_load) (const clap_plugin_t* plugin, int index);
     double (*ms_per_full_render) (const clap_plugin_t* plugin, int w, int h, int scale);
+    // Version 2.
+    void (*panel_set) (const clap_plugin_t* plugin, clap_id id, double value);
+    const char* (*preset_key) (const clap_plugin_t* plugin, int index);
+    clap_id (*ui_hover_param) (const clap_plugin_t* plugin);
 } hdslave_desktop_debug_api_t;
 }
 
@@ -219,6 +223,276 @@ std::string resolveBinaryPath (const std::string& clapPath, std::string& baseOut
 #else
     return clapPath;
 #endif
+}
+
+// What a test block told the host, passed on to the strict host's checks: its values, and its gestures, each
+// begun once and ended once.
+struct ToldHost
+{
+    StrictHostCtx* ctx;
+    std::vector<std::pair<clap_id, double>> values;
+    std::set<clap_id> open;
+    bool unpaired = false;
+    static bool CLAP_ABI push (const clap_output_events_t* list, const clap_event_header_t* h)
+    {
+        auto* self = static_cast<ToldHost*> (list->ctx);
+        if (h && h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE)
+        {
+            const auto* pv = reinterpret_cast<const clap_event_param_value_t*> (h);
+            self->values.emplace_back (pv->param_id, pv->value);
+        }
+        if (h && h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN)
+            self->unpaired |= !self->open.insert (reinterpret_cast<const clap_event_param_gesture_t*> (h)->param_id).second;
+        if (h && h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_GESTURE_END)
+            self->unpaired |= self->open.erase (reinterpret_cast<const clap_event_param_gesture_t*> (h)->param_id) == 0;
+        const clap_output_events_t strict { self->ctx, strictOutPush };
+        return strictOutPush (&strict, h);
+    }
+};
+
+// A panel edit still queued (no block or flush has taken it yet) when a state or a preset loads is dropped: neither
+// applied over the load nor told to the host. That holds for a state with or without the desktop header, the panel's
+// preset pick, the host's preset load, and a flush while inactive. An edit made after the load lands, and so does one
+// queued before a load that fails. A drag held across a load does not write its old value back, and every gesture
+// the host was told of ends.
+bool testQueuedPanelEdits (const clap_plugin_t* plug, const hdslave_desktop_debug_api_t* dbg, StrictHostCtx& ctx,
+                           uint32_t gw, uint32_t gh)
+{
+    const auto* params = static_cast<const clap_plugin_params_t*> (plug->get_extension (plug, CLAP_EXT_PARAMS));
+    const auto* state = static_cast<const clap_plugin_state_t*> (plug->get_extension (plug, CLAP_EXT_STATE));
+    const auto* presetLoad = static_cast<const clap_plugin_preset_load_t*> (plug->get_extension (plug, CLAP_EXT_PRESET_LOAD));
+    if (!params || !state || dbg->version < 2 || !dbg->panel_set || !dbg->preset_key || !dbg->ui_hover_param)
+    {
+        std::fprintf (stderr, "FAIL: no panel_set test hook\n");
+        return false;
+    }
+    // Parameters the panel can set to either end of their range.
+    std::vector<clap_param_info_t> usable;
+    for (uint32_t i = 0; i < params->count (plug); ++i)
+    {
+        clap_param_info_t info {};
+        if (params->get_info (plug, i, &info) && (info.flags & CLAP_PARAM_IS_AUTOMATABLE) != 0
+            && (info.flags & (CLAP_PARAM_IS_READONLY | CLAP_PARAM_IS_HIDDEN)) == 0 && info.max_value > info.min_value)
+            usable.push_back (info);
+    }
+    if (usable.empty())
+    {
+        std::fprintf (stderr, "FAIL: no parameter for the queued-edit test\n");
+        return false;
+    }
+    auto value = [&] (const clap_param_info_t& p) { double v = 0.0; params->get_value (plug, p.id, &v); return v; };
+    auto other = [] (const clap_param_info_t& p, double v) { return v - p.min_value < p.max_value - v ? p.max_value : p.min_value; };
+    auto same = [] (const clap_param_info_t& p, double a, double b) { return std::fabs (a - b) <= 1.0e-6 * (p.max_value - p.min_value); };
+    float inL[256] {}, inR[256] {}, outL[256] {}, outR[256] {};
+    float* inPtrs[2] = { inL, inR };
+    float* outPtrs[2] = { outL, outR };
+    clap_audio_buffer_t inBuf { inPtrs, nullptr, 2, 0, 0 };
+    clap_audio_buffer_t outBuf { outPtrs, nullptr, 2, 0, 0 };
+    clap_input_events_t none { nullptr, emptyInSize, emptyInGet };
+    ToldHost told { &ctx, {} };
+    clap_output_events_t out { &told, ToldHost::push };
+    int64_t steady = 1 << 20;
+    auto block = [&] {
+        ctx.lastOutTime = 0;
+        told.values.clear();
+        clap_process_t proc {};
+        proc.steady_time = steady;
+        steady += 256;
+        proc.frames_count = 256;
+        proc.audio_inputs = &inBuf;
+        proc.audio_inputs_count = 1;
+        proc.audio_outputs = &outBuf;
+        proc.audio_outputs_count = 1;
+        proc.in_events = &none;
+        proc.out_events = &out;
+        plug->process (plug, &proc);
+        if (plug->on_main_thread) plug->on_main_thread (plug);
+    };
+    auto flush = [&] {
+        ctx.lastOutTime = 0;
+        told.values.clear();
+        params->flush (plug, &none, &out);
+    };
+    auto save = [&] { MemStream m; clap_ostream_t os { &m, MemStream::write }; state->save (plug, &os); return m; };
+    auto load = [&] (MemStream m) { m.readPos = 0; clap_istream_t is { &m, MemStream::read }; return state->load (plug, &is); };
+    // The plug-in's own state inside the desktop one (an MPC state): after "HDSD", a version and its size.
+    auto innerOf = [] (const MemStream& m) {
+        MemStream inner;
+        uint32_t size = 0;
+        if (m.data.size() >= 12 && std::memcmp (m.data.data(), "HDSD", 4) == 0)
+        {
+            std::memcpy (&size, m.data.data() + 8, 4);
+            if (m.data.size() >= size_t (12) + size)
+                inner.data.assign (m.data.begin() + 12, m.data.begin() + 12 + long (size));
+        }
+        return inner;
+    };
+    auto toldHost = [&] (const clap_param_info_t& p, double v) {
+        for (const auto& [id, told] : told.values)
+            if (id == p.id && std::fabs (told - v) <= 1.0e-6 * (p.max_value - p.min_value)) return true;
+        return false;
+    };
+    bool ok = true;
+    auto check = [&] (bool c, const char* what, const clap_param_info_t& p) {
+        if (!c) std::fprintf (stderr, "FAIL: %s (%s)\n", what, p.name);
+        ok = ok && c;
+    };
+    // Dropped: the value is the loaded one, and the host was not told the edit.
+    auto dropped = [&] (const clap_param_info_t& p, double loaded, double edit, const char* what) {
+        check (same (p, value (p), loaded) && !toldHost (p, edit), what, p);
+        check (told.open.empty() && !told.unpaired, "a gesture left open", p);
+    };
+    // Landed: the value is the edit's, and the host was told it.
+    auto landed = [&] (const clap_param_info_t& p, double edit, const char* what) {
+        check (same (p, value (p), edit) && toldHost (p, edit), what, p);
+        check (told.open.empty() && !told.unpaired, "a gesture left open", p);
+    };
+
+    // States, with and without the desktop header, and one that fails to load.
+    const auto& info = usable.front();
+    block();
+    const double kept = value (info);
+    const MemStream saved = save();
+    dbg->panel_set (plug, info.id, other (info, kept));
+    check (load (saved), "state load", info);
+    block();
+    dropped (info, kept, other (info, kept), "a panel edit queued before a state load was not dropped");
+    dbg->panel_set (plug, info.id, other (info, kept));
+    block();
+    landed (info, other (info, kept), "a panel edit made after a state load did not land");
+    const MemStream inner = innerOf (saved);
+    check (!inner.data.empty(), "no plug-in state inside the desktop state", info);
+    dbg->panel_set (plug, info.id, other (info, kept));
+    check (load (inner), "state load without the desktop header", info);
+    block();
+    dropped (info, kept, other (info, kept), "a panel edit queued before a state load without the desktop header was not dropped");
+    MemStream junk;
+    junk.data.assign (64, 0x5a);
+    dbg->panel_set (plug, info.id, other (info, kept));
+    check (!load (junk), "a state of junk loaded", info);
+    block();
+    landed (info, other (info, kept), "a panel edit queued before a state load that failed was dropped");
+
+    // Presets: the panel's pick, the host's load, and a host load that fails.
+    if (dbg->preset_count (plug) > 0)
+    {
+        // A parameter the preset sets: a sound may keep some as they are (Reverie's keeps its chord section).
+        const clap_param_info_t* set = nullptr;
+        double preset = 0.0;
+        for (const auto& p : usable)
+        {
+            check (dbg->preset_load (plug, 0), "preset load", p);
+            block();
+            preset = value (p);
+            dbg->panel_set (plug, p.id, other (p, preset));
+            block();
+            check (dbg->preset_load (plug, 0), "preset load", p);
+            block();
+            if (same (p, value (p), preset))
+            {
+                set = &p;
+                break;
+            }
+        }
+        if (!set)
+            check (false, "no parameter the first preset sets", info);
+        else
+        {
+            dbg->panel_set (plug, set->id, other (*set, preset));
+            check (dbg->preset_load (plug, 0), "preset load", *set);
+            block();
+            dropped (*set, preset, other (*set, preset), "a panel edit queued before a panel preset pick was not dropped");
+            dbg->panel_set (plug, set->id, other (*set, preset));
+            block();
+            landed (*set, other (*set, preset), "a panel edit made after a preset pick did not land");
+            const char* key = dbg->preset_key (plug, 0);
+            check (presetLoad != nullptr && key != nullptr, "no preset-load extension or key", *set);
+            if (presetLoad && key)
+            {
+                dbg->panel_set (plug, set->id, other (*set, preset));
+                check (presetLoad->from_location (plug, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, key), "host preset load", *set);
+                block();
+                dropped (*set, preset, other (*set, preset), "a panel edit queued before a host preset load was not dropped");
+                dbg->panel_set (plug, set->id, other (*set, preset));
+                check (!presetLoad->from_location (plug, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, "no such preset"),
+                       "an unknown preset loaded", *set);
+                block();
+                landed (*set, other (*set, preset), "a panel edit queued before a preset load that failed was dropped");
+            }
+        }
+    }
+
+    // A drag held across a load (each kind): its next move does not write a value worked out from before the load.
+    int dragged = 0;
+    if (gw > 0 && gh > 0 && dbg->ui_open (plug))
+    {
+        int pw = 0, ph = 0;
+        dbg->ui_render (plug, int (gw), int (gh), 1, &pw, &ph);
+        const clap_param_info_t* knob = nullptr;
+        float kx = 0.0f, ky = 0.0f;
+        for (int y = 40; y < int (gh) && !knob; y += 6)
+            for (int x = 4; x < int (gw) && !knob; x += 6)
+            {
+                dbg->ui_mouse (plug, 1, float (x), float (y), 0, 0, 0.0f, 0);
+                const clap_id id = dbg->ui_hover_param (plug);
+                for (const auto& p : usable)
+                    if (id != CLAP_INVALID_ID && p.id == id && (p.flags & CLAP_PARAM_IS_STEPPED) == 0)
+                        knob = &p, kx = float (x), ky = float (y);
+            }
+        const char* key = dbg->preset_key (plug, 0);
+        const char* kinds[4] = { "a state load", "a state load without the desktop header", "a panel preset pick",
+                                 "a host preset load" };
+        for (int kind = 0; knob && kind < 4; ++kind)
+        {
+            if (kind >= 2 && (dbg->preset_count (plug) == 0 || (kind == 3 && (!presetLoad || !key))))
+                continue;
+            dbg->panel_set (plug, knob->id, 0.5 * (knob->min_value + knob->max_value));
+            block();
+            const double mid = value (*knob);
+            const MemStream before = save();
+            dbg->ui_mouse (plug, 0, kx, ky, 0, 0, 0.0f, 1);
+            dbg->ui_mouse (plug, 1, kx, ky - 30.0f, 0, 0, 0.0f, 1);
+            block();
+            dragged += !same (*knob, value (*knob), mid);
+            bool loadedOk = false;
+            if (kind == 0) loadedOk = load (before);
+            else if (kind == 1) loadedOk = load (innerOf (before));
+            else if (kind == 2) loadedOk = dbg->preset_load (plug, 0);
+            else loadedOk = presetLoad->from_location (plug, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, key);
+            check (loadedOk, kinds[kind], *knob);
+            block();
+            const double loaded = value (*knob);
+            dbg->ui_mouse (plug, 1, kx, ky - 60.0f, 0, 0, 0.0f, 1);
+            block();
+            if (!same (*knob, value (*knob), loaded))
+                std::fprintf (stderr, "FAIL: a drag held across %s wrote over it (%s)\n", kinds[kind], knob->name), ok = false;
+            dbg->ui_mouse (plug, 2, kx, ky - 60.0f, 0, 0, 0.0f, 1);
+            block();
+            if (!same (*knob, value (*knob), loaded))
+                std::fprintf (stderr, "FAIL: a drag let go after %s wrote over it (%s)\n", kinds[kind], knob->name), ok = false;
+            check (told.open.empty() && !told.unpaired, "a drag's gesture left open or ended twice", *knob);
+        }
+        dbg->ui_close (plug);
+    }
+    check (dragged >= 2, "no panel control the test could drag", info);
+
+    // Inactive: a flush takes the queue.
+    plug->stop_processing (plug);
+    plug->deactivate (plug);
+    const double before = value (info);
+    const MemStream saved2 = save();
+    dbg->panel_set (plug, info.id, other (info, before));
+    check (load (saved2), "state load", info);
+    flush();
+    dropped (info, before, other (info, before), "a panel edit queued before a state load was not dropped by a flush");
+    dbg->panel_set (plug, info.id, other (info, before));
+    flush();
+    landed (info, other (info, before), "a panel edit made after a state load did not land at a flush");
+    check (plug->activate (plug, 48000.0, 1, 512) && plug->start_processing (plug), "activate again", info);
+    if (ok)
+        std::printf ("ok    a panel edit queued before a state or preset load is dropped; one after it, or before a "
+                     "failed load, lands; a drag held across a load stops\n");
+    return ok;
 }
 
 bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
@@ -434,6 +708,8 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
             writePpm (snapDir + "/" + baseName + ".ppm", px, pw, ph);
 
         dbg->ui_close (plug);
+        if (!testQueuedPanelEdits (plug, dbg, ctx, gw, gh))
+            return false;
     }
 
     std::printf ("PASS  %-22s  gui=%s (%ux%u)  params=%3u  mods=%2zu  presets=%2d  render=%.1fms  rescans=%d\n",

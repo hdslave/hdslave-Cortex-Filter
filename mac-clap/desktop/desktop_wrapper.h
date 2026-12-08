@@ -37,6 +37,7 @@ struct UiParamEvent
     UiEventKind kind;
     clap_id paramId;
     double value;
+    uint32_t generation = 0; // DesktopPlugin::editGeneration when the panel made it
 };
 
 // Single producer (main thread) / single consumer (process or flush, never both at once) queue.
@@ -150,6 +151,13 @@ struct DesktopPlugin
 
     SpscQueue<2048> uiToAudio;
 
+    // A loaded state or preset replaces the values: the panel's values still queued from before it are dropped, not
+    // applied over it. Bumped on the main thread as each load starts, so a block that takes them while the load runs
+    // drops them too, and put back if the load fails (it changes nothing), so the rest still land. Without a lock two
+    // edges stay open: a value a block checks just before the bump that the plug-in applies after the load, and one
+    // a block drops while a load runs that then fails.
+    std::atomic<uint32_t> editGeneration { 0 };
+
     // What the panel shows while the user drags: the value it sent, until the plug-in has caught up. Main thread.
     std::vector<double> uiValue;
     std::vector<uint64_t> uiHoldUntil;
@@ -195,6 +203,10 @@ struct DesktopPlugin
     bool paintAllTiles (uint64_t now); // paints all MPC screen tiles
     void refreshScreenKnobs();
     void markAllDirty();
+    // Around every state or preset load, main thread: beginLoad before it returns the generation to put back;
+    // endLoad puts it back if the load failed, or ends a drag or wheel turn held across one that loaded.
+    uint32_t beginLoad();
+    void endLoad (uint32_t before, bool loaded);
 
 private:
     void enqueue (UiEventKind kind, clap_id id, double value);
@@ -226,5 +238,12 @@ typedef struct hdslave_desktop_debug_api
     int (*preset_count) (const clap_plugin_t* plugin);
     bool (*preset_load) (const clap_plugin_t* plugin, int index);
     double (*ms_per_full_render) (const clap_plugin_t* plugin, int w, int h, int scale);
+    // Version 2: an edit of parameter `id` from the panel (gesture begin, the value, gesture end), as a click on its
+    // control makes it: queued for the next block or flush.
+    void (*panel_set) (const clap_plugin_t* plugin, clap_id id, double value);
+    // The load key of panel preset `index`, for the preset-load extension, or null.
+    const char* (*preset_key) (const clap_plugin_t* plugin, int index);
+    // The one parameter under the pointer after a ui_mouse move: CLAP_INVALID_ID over none, or a two-axis field.
+    clap_id (*ui_hover_param) (const clap_plugin_t* plugin);
 } hdslave_desktop_debug_api_t;
 }
