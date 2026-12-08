@@ -98,12 +98,20 @@ void testStable()
     std::uniform_real_distribution<float> unit (0.0f, 1.0f);
     for (float rate : { 44100.0f, 48000.0f, 96000.0f })
         for (int c = 0; c < cubeCount; ++c)
+        {
+            CubeTable independent = cubeTable (c);
+            std::fill_n (independent.sameQ, maxBands, false);
+            std::fill_n (independent.sameMix, maxBands, false);
             for (int n = 0; n < 24; ++n)
             {
                 const Position p { unit (random), unit (random), unit (random) };
                 const float emphasis = n < 8 ? 1.0f : (n < 16 ? -1.0f : 2.0f * unit (random) - 1.0f);
                 Design d;
                 design (cubeTable (c), p, emphasis, rate, d);
+                Design reference;
+                design (independent, p, emphasis, rate, reference);
+                CHECK (std::memcmp (d.band, reference.band, sizeof (d.band)) == 0
+                       && std::memcmp (d.k, reference.k, sizeof (d.k)) == 0 && d.wet == reference.wet && d.dryGain == reference.dryGain);
                 bool ok = std::isfinite (d.wet) && std::isfinite (d.dryGain);
                 for (int b = 0; b < d.bands; ++b)
                 {
@@ -126,6 +134,7 @@ void testStable()
                     CHECK (late < 1e-3);
                 }
             }
+        }
 }
 
 // The response maths against filters known by heart: a 2-pole low pass at its cutoff is Q (-3 dB at 0.707); a bell

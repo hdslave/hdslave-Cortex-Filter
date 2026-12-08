@@ -111,6 +111,8 @@ __attribute__ ((always_inline)) inline float saturate (float u)
 // approaching +/- 2.
 __attribute__ ((always_inline)) inline Pair saturateBandPair (Pair u)
 {
+    if (std::fabs (u[0]) <= 1.0f && std::fabs (u[1]) <= 1.0f)
+        return u;
     const Pair zero { 0.0f, 0.0f }, one { 1.0f, 1.0f }, cap { 1e15f, 1e15f };
     const Pair a = u < zero ? -u : u;
     const Pair ac = a < cap ? a : cap;
@@ -1068,8 +1070,9 @@ private:
         }
         else
         {
-            for (int b = 0; b < bandsNow; ++b)
-                pairs[b] = pairTarget[b];
+            if (changed || doSnap) // settle() can interrupt a ramp before its last sample
+                for (int b = 0; b < bandsNow; ++b)
+                    pairs[b] = pairTarget[b];
             wetPair = wetTarget, dryPair = dryTarget;
             distDrive = distDriveTarget, distPost = distPostTarget;
             ramping = false;

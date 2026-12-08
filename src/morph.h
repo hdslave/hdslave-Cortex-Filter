@@ -31,6 +31,7 @@ struct CubeTable
 {
     int bands = 0; // bands some corner uses; the rest pass everything everywhere and are skipped
     float band[maxBands][blendFieldCount][8] {};
+    bool sameQ[maxBands] {}, sameMix[maxBands] {}; // all eight corners match the preceding band
     bool bell[maxBands] {}; // some corner has a bell on the band
     bool tailLowpass = false; // last band is a pure low pass at every corner (distortion saturates before it)
     float gainDb[8] {}, dry[8] {};
@@ -66,6 +67,15 @@ inline const CubeTable* cubeTables()
                 }
                 t[c].gainDb[corner] = f.gainDb;
                 t[c].dry[corner] = f.dry;
+            }
+            for (int b = 1; b < t[c].bands; ++b)
+            {
+                const auto& prev = t[c].band[b - 1];
+                const auto& curr = t[c].band[b];
+                t[c].sameQ[b] = std::memcmp (prev[logQ], curr[logQ], sizeof (curr[logQ])) == 0;
+                t[c].sameMix[b] = true;
+                for (int field : { dryMix, lpMix, bpMix, hpMix })
+                    t[c].sameMix[b] &= std::memcmp (prev[field], curr[field], sizeof (curr[field])) == 0;
             }
             if (t[c].bands > 1)
             {
@@ -164,17 +174,22 @@ inline void design (const CubeTable& c, const Position& p, float emphasis, float
     // The rate's two constants, kept from the last design at this rate on this thread (the sound designs on the
     // audio thread, the screen on its own, and instances share neither; worked out again only when it changes;
     // the same values either way, so the design is to the bit as it was).
-    thread_local float rateSeen = 0.0f, piOverRateSeen = 0.0f, highestSeen = 0.0f;
-    if (rate != rateSeen)
-        piOverRateSeen = pi / rate, highestSeen = std::log2 (0.45f * rate), rateSeen = rate;
-    const float qShift = emphasis * (emphasis < 0.0f ? emphasisWideOctaves : emphasisOctaves), piOverRate = piOverRateSeen;
-    const float lowest = 3.321928f, highest = highestSeen; // log2 of 10 Hz and of 0.45 of the rate
+    struct RateConstants { float rate, piOverRate, highest; };
+    thread_local RateConstants cached {};
+    if (rate != cached.rate)
+        cached = { rate, pi / rate, std::log2 (0.45f * rate) };
+    const float qShift = emphasis * (emphasis < 0.0f ? emphasisWideOctaves : emphasisOctaves), piOverRate = cached.piOverRate;
+    const float lowest = 3.321928f, highest = cached.highest; // log2 of 10 Hz and of 0.45 of the rate
     constexpr float leastLogQ = -3.321928f, mostLogQ = 6.321928f;     // log2 of minQ and maxQ
     static_assert (minQ == 0.1f && maxQ == 80.0f, "the log2 above are these");
     // Emphasis below 0 widens the bands; a wider boost would add as much more energy as it is wider (its energy goes
     // as its gain squared times its width), so a boost comes down by as many dB as that, to no less than half.
     const float widen = qShift < 0.0f ? 3.0103f * qShift : 0.0f;
     float emphTrimDb = 0.0f;
+    // Adjacent resonators often share their Q or routing at every corner. Their
+    // blend at this position is identical, including its floating-point rounding.
+    float baseLogQ = 0.0f, effLogQ = 0.0f, k = 0.0f;
+    float dry = 0.0f, lp = 0.0f, bpMixAt = 0.0f, hp = 0.0f;
     d.bands = c.bands;
     d.tailLowpass = c.tailLowpass;
     for (int b = 0; b < c.bands; ++b)
@@ -182,9 +197,12 @@ inline void design (const CubeTable& c, const Position& p, float emphasis, float
         const auto& f = c.band[b];
         const float logAt = blend (f[logHz], w);
         const float hz = fastExp2 (std::clamp (logAt, lowest, highest));
-        const float baseLogQ = blend (f[logQ], w);
-        const float effLogQ = std::clamp (baseLogQ + qShift, leastLogQ, mostLogQ);
-        const float k = fastExp2 (-effLogQ); // 1 / Q
+        if (! c.sameQ[b])
+        {
+            baseLogQ = blend (f[logQ], w);
+            effLogQ = std::clamp (baseLogQ + qShift, leastLogQ, mostLogQ);
+            k = fastExp2 (-effLogQ); // 1 / Q
+        }
         const float g = fastTan (hz * piOverRate);
         const float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
         float bell = 0.0f;
@@ -199,7 +217,12 @@ inline void design (const CubeTable& c, const Position& p, float emphasis, float
                 db *= std::max (0.0f, 1.0f - 2.0f * (logAt - highest));
             bell = fastExp2 (db * dbToLog2) - 1.0f;
         }
-        const float dry = blend (f[dryMix], w), lp = blend (f[lpMix], w), bp = blend (f[bpMix], w) + bell, hp = blend (f[hpMix], w);
+        if (! c.sameMix[b])
+        {
+            dry = blend (f[dryMix], w), lp = blend (f[lpMix], w);
+            bpMixAt = blend (f[bpMix], w), hp = blend (f[hpMix], w);
+        }
+        const float bp = bpMixAt + bell;
         // Emphasis above 0 sharpens resonant LP/HP peaks (unlike bells and BP, which scale by k = 1 / Q). Compensate
         // by half the extra resonant peak growth above Q = 4 (log2 Q > 2), capped at 12 dB, so gentle utility HP/LP
         // edges on Vowels/Resonators keep their level while resonant LP/HP cubes don't blast +35 dB into the limiter.

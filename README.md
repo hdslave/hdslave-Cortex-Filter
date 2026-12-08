@@ -382,6 +382,12 @@ instruction a cycle):
 | Typical: a five-band cube moved by the LFO | about 57,000 | 1.2 % |
 | Standing still | about 42,000 | 0.9 % |
 
+On the SP-16 build, reusing identical band settings and skipping the distortion curve when both channels are within
+its linear range reduced average instructions per 128-frame block by 1.9% with a slow LFO, 3.8% in the moving
+seven-band case, 9.6% with distortion, 4.8% with Acid Steps, and 4.4% with the cube standing still. These counts
+compare the ARMv7 plug-in with `18679c0` under Cortex-A9 QEMU, over 750 CLAP process calls per case at 48 kHz.
+Physical SP-16 callback timing remains unmeasured.
+
 The page's input and output meters are worked out only while Melodee paints the page.
 
 Since 0.3.3 the effect does not sleep while the envelope follower is still falling with an Env depth or Env Trigger
