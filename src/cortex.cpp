@@ -762,6 +762,20 @@ struct FlushDenormals
 #endif
 };
 
+// On the SP-16 (ARMv7) the host's mode is left as it is, and read: whether this thread rounds to nearest and flushes
+// denormals to zero, as NEON always does there and as DriftOS sets its audio thread (FPSCR's RMode 0, FZ 1). Only
+// then may the engine's NEON step stand for its scalar one (Engine::roundsAsNeon). Anywhere else there is one path.
+inline bool threadRoundsAsNeon()
+{
+#if CORTEX_NEON32
+    uint32_t fpscr;
+    asm volatile ("vmrs %0, fpscr" : "=r"(fpscr));
+    return (fpscr & ((3u << 22) | (1u << 24))) == (1u << 24);
+#else
+    return false;
+#endif
+}
+
 // The host's transport as the engine takes it: no transport is the song stopped at 120 bpm; the loop only while one
 // is told.
 Engine::SongNow songOf (const clap_event_transport* t)
@@ -813,6 +827,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
 {
     auto& p = of (plugin);
     [[maybe_unused]] FlushDenormals flush;
+    p.engine.roundsAsNeon (threadRoundsAsNeon());
     const uint32_t frames = process->frames_count;
     if (process->audio_outputs_count < 1 || process->audio_outputs[0].channel_count < 1 || process->audio_outputs[0].data32 == nullptr
         || process->audio_outputs[0].data32[0] == nullptr

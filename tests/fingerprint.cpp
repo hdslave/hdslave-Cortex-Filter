@@ -8,7 +8,10 @@
 // factory's other filters, the sequencer (its clocks, gates and envelope, under a stopping and jumping song) and the
 // edit filter's settings changed as it plays; from 0.3.1, blocks flooded with more events than there are
 // parameters. Hashes hold
-// for this toolchain and these flags (Melodee's build image, -O3 -mcpu=cortex-a55 -ffp-contract=fast).
+// for this toolchain and these flags (Melodee's build image, -O3 -mcpu=cortex-a55 -ffp-contract=fast). The SP-16's
+// object has hashes of its own, in tests/fingerprint-sp16.txt (`make sp16-fingerprint`): its processor has no fused
+// multiply-add. CORTEX_FP_MODE sets the thread's floating-point mode for a run on it (tests/fpmode.h).
+#include "fpmode.h"
 #include "signal.h"
 
 #include <clap/clap.h>
@@ -59,6 +62,17 @@ uint64_t fnv (uint64_t h, const void* data, size_t n)
     return h;
 }
 
+// The loop at a rate and length, made once: the scenarios play the same few, and making one is most of a scenario's
+// time where the test runs on an emulated processor.
+const Stereo& loopOf (double rate, double seconds)
+{
+    static std::map<std::pair<double, double>, Stereo> made;
+    auto found = made.find ({ rate, seconds });
+    if (found == made.end())
+        found = made.emplace (std::make_pair (rate, seconds), loop (rate, seconds)).first;
+    return found->second;
+}
+
 uint64_t render (const Scenario& s)
 {
     const auto* d = factory->get_plugin_descriptor (factory, 0);
@@ -89,7 +103,8 @@ uint64_t render (const Scenario& s)
         if (c.name == "Cube")
             c.name = "Filter", c.value = std::round (c.value) + 1.0;
     const size_t frames = (size_t) (s.seconds * s.rate);
-    const Stereo in = s.signal == 0 ? loop (s.rate, s.seconds) : whiteNoise (frames, 0.7f, 5);
+    const Stereo noise = s.signal == 0 ? Stereo {} : whiteNoise (frames, 0.7f, 5);
+    const Stereo& in = s.signal == 0 ? loopOf (s.rate, s.seconds) : noise;
     std::vector<float> l (s.block), r (s.block), allL, allR;
     uint64_t h = 0xcbf29ce484222325ull;
     for (size_t at = 0; at < frames; at += s.block)
@@ -312,6 +327,7 @@ std::vector<Scenario> scenarios()
 
 int main (int argc, char** argv)
 {
+    setTestFpMode();
     if (argc < 2)
     {
         std::fprintf (stderr, "usage: fingerprint PLUGIN.clap [EXPECTED.txt]\n");

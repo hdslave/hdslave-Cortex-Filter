@@ -34,7 +34,7 @@ $(OUT)/test/CortexFilter-loadhook.clap: $(SOURCES) $(HEADERS) src/exports.map Ma
 	@mkdir -p $(OUT)/test
 	$(CXX) $(CXXFLAGS) -DHDSLAVE_LOAD_HOOK $(SOURCES) $(LDFLAGS) -o $@
 
-$(OUT)/host: tests/host.cpp tests/wav.h tests/png.h tests/signal.h $(HEADERS) Makefile
+$(OUT)/host: tests/host.cpp tests/fpmode.h tests/wav.h tests/png.h tests/signal.h $(HEADERS) Makefile
 	@mkdir -p $(OUT)
 	$(CXX) $(TESTFLAGS) tests/host.cpp -ldl -o $@
 
@@ -42,7 +42,7 @@ $(OUT)/engine-test: tests/engine.cpp tests/signal.h $(HEADERS) Makefile
 	@mkdir -p $(OUT)
 	$(CXX) $(TESTFLAGS) $(OPT) -Isrc tests/engine.cpp -o $@ # the shipped maths: its to-the-bit checks hold for it
 
-$(OUT)/fingerprint: tests/fingerprint.cpp tests/signal.h Makefile
+$(OUT)/fingerprint: tests/fingerprint.cpp tests/fpmode.h tests/signal.h Makefile
 	@mkdir -p $(OUT)
 	$(CXX) $(TESTFLAGS) tests/fingerprint.cpp -ldl -o $@
 
@@ -84,22 +84,43 @@ clean:
 
 # SP-16 device build with the freesp16 toolchain. The desktop host loads the regular Linux build.
 SP16_CXX ?= arm-linux-gnueabi-g++
+SP16_FLAGS := $(filter-out -mcpu=cortex-a55,$(CXXFLAGS)) -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp
+SP16_RUN := qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
 .PHONY: sp16
 sp16: $(OUT)/sp16/CortexFilter.clap
 $(OUT)/sp16/CortexFilter.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
 	@mkdir -p $(@D)
-	$(SP16_CXX) $(filter-out -mcpu=cortex-a55,$(CXXFLAGS)) -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp $(SOURCES) $(LDFLAGS) -o $@
+	$(SP16_CXX) $(SP16_FLAGS) $(SOURCES) $(LDFLAGS) -o $@
 $(OUT)/sp16/test/CortexFilter-loadhook.clap: $(SOURCES) $(HEADERS) src/exports.map Makefile
 	@mkdir -p $(@D)
-	$(SP16_CXX) $(filter-out -mcpu=cortex-a55,$(CXXFLAGS)) -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -DHDSLAVE_LOAD_HOOK $(SOURCES) $(LDFLAGS) -o $@
+	$(SP16_CXX) $(SP16_FLAGS) -DHDSLAVE_LOAD_HOOK $(SOURCES) $(LDFLAGS) -o $@
 
-# The host tests on the device object, under qemu-arm as a Cortex-A9 with the toolchain's glibc 2.13 sysroot, also in
-# sp16-toolchain:gcc11-egl. The test program links libstdc++ statically: the sysroot's is older than GCC 11's.
-# Pictures go to build/sp16/.
-.PHONY: sp16-test
-$(OUT)/sp16/host: tests/host.cpp tests/wav.h tests/png.h tests/signal.h $(HEADERS) Makefile
+# The tests on the device object, under qemu-arm as a Cortex-A9 with the toolchain's glibc 2.13 sysroot, also in
+# sp16-toolchain:gcc11-egl. The test programs link libstdc++ statically: the sysroot's is older than GCC 11's.
+# Pictures go to build/sp16/. On the unit the engine has a NEON step of its own, taken only where the thread rounds
+# as NEON does (to nearest, denormals flushed to zero: DriftOS's audio thread), so:
+#   - tests/sp16_parity.cpp, built as the object is, holds the NEON paths against the scalar ones to the bit;
+#   - the host tests run twice, as a thread starts (the scalar step) and in DriftOS's mode (CORTEX_FP_MODE=ftz);
+#   - `make sp16-fingerprint` holds the object's sound to the bit, in both modes, against tests/fingerprint-sp16.txt
+#     (the hashes of the object before the NEON step was written; a speed-up must leave them as they are).
+.PHONY: sp16-test sp16-fingerprint sp16-fingerprint-update
+$(OUT)/sp16/host: tests/host.cpp tests/fpmode.h tests/wav.h tests/png.h tests/signal.h $(HEADERS) Makefile
 	@mkdir -p $(@D)
 	$(SP16_CXX) $(TESTFLAGS) -Wno-psabi tests/host.cpp -static-libstdc++ -static-libgcc -ldl -o $@
-sp16-test: $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16/test/CortexFilter-loadhook.clap $(OUT)/sp16/host
+$(OUT)/sp16/parity: tests/sp16_parity.cpp tests/fpmode.h tests/signal.h $(HEADERS) Makefile
+	@mkdir -p $(@D)
+	$(SP16_CXX) $(filter-out -fvisibility=hidden -fPIC,$(SP16_FLAGS)) -Wno-psabi tests/sp16_parity.cpp -static-libstdc++ -static-libgcc -o $@
+$(OUT)/sp16/fingerprint: tests/fingerprint.cpp tests/fpmode.h tests/signal.h Makefile
+	@mkdir -p $(@D)
+	$(SP16_CXX) $(TESTFLAGS) -Wno-psabi tests/fingerprint.cpp -static-libstdc++ -static-libgcc -ldl -o $@
+sp16-test: $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16/test/CortexFilter-loadhook.clap $(OUT)/sp16/host $(OUT)/sp16/parity
 	sp16-check-glibc $(OUT)/sp16/CortexFilter.clap
-	qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot $(OUT)/sp16/host $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16 $(OUT)/sp16/test/CortexFilter-loadhook.clap
+	$(SP16_RUN) $(OUT)/sp16/parity
+	$(SP16_RUN) $(OUT)/sp16/host $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16 $(OUT)/sp16/test/CortexFilter-loadhook.clap
+	CORTEX_FP_MODE=ftz $(SP16_RUN) $(OUT)/sp16/host $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16 $(OUT)/sp16/test/CortexFilter-loadhook.clap
+sp16-fingerprint: $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16/fingerprint
+	$(SP16_RUN) $(OUT)/sp16/fingerprint $(OUT)/sp16/CortexFilter.clap tests/fingerprint-sp16.txt > /dev/null
+	CORTEX_FP_MODE=ftz $(SP16_RUN) $(OUT)/sp16/fingerprint $(OUT)/sp16/CortexFilter.clap tests/fingerprint-sp16.txt > /dev/null
+# The unit's hashes after a change meant to change the sound (never for a speed-up).
+sp16-fingerprint-update: $(OUT)/sp16/CortexFilter.clap $(OUT)/sp16/fingerprint
+	$(SP16_RUN) $(OUT)/sp16/fingerprint $(OUT)/sp16/CortexFilter.clap > tests/fingerprint-sp16.txt

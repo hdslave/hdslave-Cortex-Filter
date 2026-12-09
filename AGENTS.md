@@ -70,6 +70,43 @@ hdslaveOS-SP16 until 2026-12-08).
   running sequence and a drag; `testSp16Plot` in `tests/engine.cpp` holds the plot's rows and what is painted from
   them to the exact response.
 
+## The SP-16's sound
+
+The unit's object is ARMv7 with NEON. Its sound is held to the bit like the MPC's, by `tests/fingerprint-sp16.txt`
+(`make sp16-fingerprint`): the same scenarios, with hashes of their own because the Cortex-A9 has no fused
+multiply-add.
+
+- **The compiler will not use NEON for you.** Without unsafe maths GCC keeps a float vector's arithmetic out of
+  NEON registers on ARMv7, so `Pair` and `Quad` (`engine.h`, `morph.h`) become scalar code a lane at a time, with
+  every value copied to the stack on the way. `arm_neon.h`'s float compares and negate come out scalar too: write
+  those as the instruction (`above`, `atLeast`) or as a turn of the sign bit (`flipped`).
+- **NEON by hand, and only where the thread rounds as NEON does.** NEON on ARMv7 rounds to nearest and flushes
+  denormals to zero whatever the FPSCR says. `pluginProcess` reads the FPSCR at each call and tells the engine
+  (`Engine::roundsAsNeon`): only then does it take `runStep`, the NEON blend and the NEON coefficient steps, which
+  then give the scalar code's results to the bit. DriftOS sets its audio thread that way. Any other mode keeps
+  the scalar code. The plug-in never sets the mode itself. Moves (copies, zips) round nothing and need no word.
+- **The same sums in the same order.** `runStep` works a band at a time over a control step's frames, which changes
+  no number: each band's frame is `runBandStep`'s sums and products. VMLA is a rounded product then a rounded sum
+  on this processor. Do not regroup an expression to save an instruction.
+- **Nothing that moves a number on another processor.** A change whose proof leans on the A9 having no fused
+  multiply-add (the early return in `glideTo`) sits behind `CORTEX_NEON32`.
+- **No C library call a band or a control step** where an instruction does: `nearest` (VCVTR) for `nearbyint`,
+  `wholeCycles` for `floor` and a 64-bit conversion. The LFO's sine and the envelope's logarithm are still calls,
+  because only the library gives the library's bits.
+- **Check it** with `tools/sp16-audio.sh`: the unit's object played as DriftOS plays an insert (44.1 kHz, 64
+  frames), with guest instructions for every process call and a model of the A9's two L1 caches. Given two
+  objects it compares the second with the first and fails unless every scene sounds the same; name the baseline
+  by its SHA-256. `profile` lists the costliest functions and the cache lines a callback touches. Its counts run
+  against the toolchain's sysroot, whose C library does its arithmetic in software (and so ignores the
+  processor's rounding mode): say so beside any figure, never give one as a time on a unit, and do not compare
+  two objects there in a mode that does not round to nearest.
+- **Tests.** `tests/sp16_parity.cpp` (in `make sp16-test`) runs an engine on the NEON step beside one on the scalar
+  step, and the NEON blend beside the plain one, and compares every bit; the host tests run in both thread modes.
+  A new NEON path needs a case there, and a broken copy of it that the case catches.
+- **Tried and set aside:** the filter's design with four bands to a NEON register. It gave the same designs and no
+  fewer instructions than a band at a time with NEON blends (967 to 1,819 a design against 730 to 1,910): loading
+  its constants into every lane and moving lanes in and out cost what the lanes saved.
+
 ## Release packaging
 
 Every release ZIP includes the full repository `LICENSE.txt` beside the third-party notices, outside signed plug-in bundles. Preserve both when packaging the plug-in for another project.

@@ -6,6 +6,7 @@
 //   host CortexFilter.clap OUT_FOLDER CortexFilter-loadhook.clap
 // (the third: the plug-in built with HDSLAVE_LOAD_HOOK, for testBlockInsideLoad)
 #include "png.h"
+#include "fpmode.h"
 #include "signal.h"
 #include "wav.h"
 #include "../src/melodee_screen.h"
@@ -2509,6 +2510,7 @@ void testSixteenPartialPaints()
 
 int main (int argc, char** argv)
 {
+    setTestFpMode();
     if (argc < 3)
     {
         std::fprintf (stderr, "usage: host CortexFilter.clap OUT_FOLDER\n");

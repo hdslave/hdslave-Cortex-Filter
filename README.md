@@ -140,6 +140,9 @@ that takes a bank edit; across `tools/bench.sh`'s eight cases a block costs from
 desktop build's copy of 0.3.4 has the same change. Every fingerprint hash holds; 0.3.10 has not been run on the MPC or
 the SP-16.
 
+On the SP-16, 0.3.10 also plays the same sound, to the bit, in 27% to 74% fewer instructions a callback than the
+build before that change, with its left and right in NEON written by hand ([Cost](#cost)).
+
 ## Donate
 
 If you'd like to support the work on these plug-ins, you can donate at [ko-fi.com/hdslave](https://ko-fi.com/hdslave).
@@ -154,7 +157,7 @@ In DriftOS 0.0.4-alpha and later, tap **+ ADD** in TRACK MENU’s Device Rack, c
 
 The Linux desktop test build is `build/CortexFilter.clap` from `./build.sh`. With the freesp16 ARM toolchain, `make sp16` produces `build/sp16/CortexFilter.clap` for the SP-16 Plugins directory. Both use the same CLAP ID and project state. The editor uses Barlow on its touch controls, licensed under the SIL Open Font License in `licenses/OFL-barlow.txt`.
 
-The download is `hdslave-Cortex-Filter-freesp16-0.3.9.zip` in [release 0.3.9](https://github.com/hdslave/hdslave-Cortex-Filter/releases/tag/v0.3.9). Unzip it at the root of the USB stick the app starts from: `CortexFilter.clap` then sits in `Plugins/`, the plug-in folder every app on the stick shares (builds made before 2026-11-28 read `freesp16-data/freesp16/Plugins/` instead). The object is ARMv7-A, softfp, glibc 2.13, and it needs only `libm` and `libc`. It implements `sp16plugins` 0.2 (`org.sixteen.screen/2` with dirty rectangles and `clap.remote-controls`, keeping `org.sixteen.screen/1` for v1 hosts). The host tests, the editor's included, pass on it under qemu-arm as a Cortex-A9 (`make sp16-test` in freesp16's toolchain image `sp16-toolchain:gcc11-egl`) and `sp16plugins-check --unit` passes with 0 failures and 0 warnings. It has not been run on a unit yet.
+The download is `hdslave-Cortex-Filter-freesp16-0.3.9.zip` in [release 0.3.9](https://github.com/hdslave/hdslave-Cortex-Filter/releases/tag/v0.3.9). Unzip it at the root of the USB stick the app starts from: `CortexFilter.clap` then sits in `Plugins/`, the plug-in folder every app on the stick shares (builds made before 2026-11-28 read `freesp16-data/freesp16/Plugins/` instead). The object is ARMv7-A, softfp, glibc 2.13, and it needs only `libm` and `libc`. It implements `sp16plugins` 0.2 (`org.sixteen.screen/2` with dirty rectangles and `clap.remote-controls`, keeping `org.sixteen.screen/1` for v1 hosts). The host tests, the editor's included, pass on it under qemu-arm as a Cortex-A9 (`make sp16-test` in freesp16's toolchain image `sp16-toolchain:gcc11-egl`), its sound is held to the bit there by `tests/fingerprint-sp16.txt` (`make sp16-fingerprint`), and `sp16plugins-check --unit` passes with 0 failures and 0 warnings. It has not been run on a unit yet.
 
 The 0.3.8 source build keeps clocked filter sequences running through quiet passages so the selected filter and fade are ready as soon as input returns.
 
@@ -423,7 +426,55 @@ seven-band case, 9.6% with distortion, 4.8% with Acid Steps, and 4.4% with the c
 compare the ARMv7 plug-in with `18679c0` under Cortex-A9 QEMU, over 750 CLAP process calls per case at 48 kHz.
 Physical SP-16 callback timing remains unmeasured.
 
-After 0.3.9 the SP-16 editor is drawn for a screen shown one canvas pixel to one panel pixel:
+After 0.3.9 the SP-16's object also plays in fewer instructions and touches less of the processor's first-level
+caches, with the same sound to the bit. Its compiler keeps a float vector's arithmetic out of NEON registers on
+ARMv7, so the pairs that carry left and right through the bands had become scalar code a lane at a time, working on
+copies of the coefficients on the stack, in a loop unrolled once for each count of bands; and the filter's design
+rounded through the C library's `nearbyint` up to three times a band. Now:
+
+- a control step's frames run in NEON written by hand (`Engine::runStep`): the same sums and products in the same
+  order, a band at a time over the step's eight frames, the coefficients and state read and written where they
+  live, one loop for every count of bands;
+- the design rounds with the one instruction that rounds as the thread does, blends the cube's corners in NEON, and
+  keeps a level's gain while its dB stands still;
+- NEON on this processor always rounds to nearest and flushes denormals to zero, so the plug-in reads the thread's
+  mode at each call and takes these paths only when it is that mode, as DriftOS sets its audio thread; in any other
+  mode it plays through the scalar code.
+
+The counts are for one process call of 64 frames at 44.1 kHz with the loop playing, as DriftOS calls an insert, under
+Cortex-A9 QEMU against the toolchain's glibc 2.13 sysroot, compared with `989f5cd` (`tools/sp16-audio.sh`). A line is
+32 bytes of an L1 cache (1,024 lines each for data and for code):
+
+| Scene | Instructions | of them in the C library | Data lines touched | Code lines touched |
+| --- | ---: | ---: | ---: | ---: |
+| Init | 20,555 → 15,043 | 2 → 1 | 150 → 148 | 318 → 322 |
+| Talking Loop | 198,805 → 64,579 | 52,885 → 16,938 | 330 → 244 | 952 → 500 |
+| Wide Space (left and right apart) | 185,574 → 72,798 | 67,098 → 24,934 | 283 → 225 | 843 → 518 |
+| Chord Glow | 169,707 → 44,571 | 29,194 → 1 | 317 → 232 | 903 → 446 |
+| Acid Sequence | 117,011 → 50,184 | 40,135 → 15,662 | 264 → 228 | 776 → 552 |
+| A cube standing still | 37,771 → 20,515 | 1,479 → 1 | 169 → 156 | 381 → 322 |
+| Seven bands, both sides apart, everything moving, Drive | 274,158 → 100,680 | 103,218 → 34,726 | 343 → 261 | 1,000 → 530 |
+| The same with the filter's distortion | 324,573 → 107,388 | 115,410 → 34,727 | 341 → 262 | 989 → 554 |
+
+Every one of the 23 scenes measured (the fifteen factory presets and eight settings made to cost) takes fewer
+instructions in every callback, from 27% fewer (Init) to 74% (Chord Glow), and all 23 give the same output samples
+from both objects. What is left in the C library is mostly the LFO's sine and the envelope's logarithm, which stay
+calls because only the library gives the library's bits; that sysroot's library does its arithmetic in software, so
+those calls weigh more here than they may on a unit. In the mode a thread starts in, which DriftOS's audio thread is
+not in, the object plays through its scalar loop: the same samples again, the eighteen scenes with something moving
+10% to 26% shorter than before (the design's and the control step's share), the five with nothing moving 0.2% to
+1.4% longer.
+
+The model also runs each cache with only the plug-in's own callbacks in it, which shows what does not fit even
+undisturbed. The old object then missed its code about 1,300 times a callback on Talking Loop and 1,600 on the
+seven-band scene (its loops, unrolled for each count of bands, did not sit together in a four-way cache); now about
+10 and 20. Its data fits either way: under one miss a callback in every scene now, as in most before (the two
+stepping scenes had 14 and 40). These figures move with where the object and the stack happen to lie, and two went
+the other way: Hit Steps' code misses (5 to 15 a callback) and the most data misses any one callback of Bar Gate
+takes (4 to 7). A unit's caches also hold whatever else the sampler runs between calls, and none of this is a time:
+physical SP-16 callback timing remains unmeasured.
+
+After 0.3.9 the SP-16 editor is also drawn for a screen shown one canvas pixel to one panel pixel:
 
 - the response plot has a sample for every pixel column (204 across, where the MPC page's 112 were stretched), each
   on the row its exact response rounds to;
@@ -462,7 +513,7 @@ sound, so on the MPC this only adds time at the longest Env Releases (a fall ove
 in floats, and no closed form gives its roundings, so only running it keeps the sound to the bit.
 
 The left and right channels run side by side in one vector register, through a loop unrolled for the cube's band
-count. While the point moves, the filter is worked out again every 8 frames, with polynomial `exp2` and `tan`
+count (on the MPC; on the SP-16 through `runStep` above). While the point moves, the filter is worked out again every 8 frames, with polynomial `exp2` and `tan`
 (accurate to about 1e-6) and the corners blended four at a time, and its SVF and gain coefficients are linearly
 interpolated per sample across each 8-frame step; standing still, neither runs. That keeps modulation artifacts
 within 0.3 dB of per-sample filter design (`-98.1 dB` on a 3 Hz vowel sweep and `-83.0 dB` on a 20 Hz resonant sweep,

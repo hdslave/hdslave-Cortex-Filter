@@ -12,6 +12,19 @@
 #include <cstdint>
 #include <cstring>
 
+// The SP-16's ARMv7: GCC keeps a float vector's arithmetic out of NEON registers there unless it is told the maths may
+// be unsafe (NEON on ARMv7 always rounds to nearest and flushes denormals to zero, whatever the FPSCR says), so the
+// vector types here and in engine.h come out as scalar code a lane at a time. Where that costs, the same sums are
+// also written for NEON by hand, for a caller whose thread is known to round as NEON does. Not for a processor with a
+// fused multiply-add (VFPv4): there the scalar code may fuse a product into a sum, and NEON's VMLA, which rounds the
+// product first, would no longer be it.
+#if defined(__arm__) && defined(__ARM_NEON) && ! defined(__aarch64__) && ! defined(__ARM_FEATURE_FMA)
+#include <arm_neon.h>
+#define CORTEX_NEON32 1
+#else
+#define CORTEX_NEON32 0
+#endif
+
 namespace cortex
 {
 constexpr float pi = 3.14159265358979f;
@@ -91,13 +104,39 @@ inline const CubeTable* cubeTables()
 }
 inline const CubeTable& cubeTable (int index) { return cubeTables()[std::clamp (index, 0, cubeCount - 1)]; }
 
+// The whole number nearest `x` (|x| under 2^31), as the thread's rounding mode has it: nearbyint's value. On the
+// SP-16's ARMv7 nearbyint is a call into the C library, which saves and restores the floating-point environment
+// around a few lines of arithmetic; VCVTR is the one instruction that rounds by the mode. It gives 0 where nearbyint
+// gives -0 (for x in -0.5..-0), which fastExp2 cannot tell apart: x - 0 and x - -0 are the same number there, 1 for
+// an x of -0 either way once the series adds 1, and both are the whole number 0.
+struct Nearest
+{
+    int32_t whole;
+    float value;
+};
+inline Nearest nearest (float x)
+{
+#if defined(__arm__) && defined(__VFP_FP__) && ! defined(__SOFTFP__)
+    float bits, value;
+    __asm__ ("vcvtr.s32.f32 %0, %2\n\tvcvt.f32.s32 %1, %0" : "=&t" (bits), "=t" (value) : "t" (x));
+    Nearest n;
+    std::memcpy (&n.whole, &bits, sizeof (n.whole));
+    n.value = value;
+    return n;
+#else
+    const float value = std::nearbyint (x);
+    return { (int32_t) value, value };
+#endif
+}
+
 // 2^x for |x| < 126, to about 1e-7: 2^round(x) from the float's exponent bits, 2^f for |f| <= 1/2 from its series.
 inline float fastExp2 (float x)
 {
     x = std::clamp (x, -126.0f, 126.0f);
-    const float n = std::nearbyint (x), f = (x - n) * 0.6931471805599453f; // e^f now
+    const Nearest n = nearest (x);
+    const float f = (x - n.value) * 0.6931471805599453f; // e^f now
     const float p = 1.0f + f * (1.0f + f * (0.5f + f * (1.0f / 6.0f + f * (1.0f / 24.0f + f * (1.0f / 120.0f + f * (1.0f / 720.0f + f * (1.0f / 5040.0f)))))));
-    union { uint32_t bits; float value; } scale { (uint32_t) ((int32_t) n + 127) << 23 };
+    union { uint32_t bits; float value; } scale { (uint32_t) (n.whole + 127) << 23 };
     return p * scale.value;
 }
 
@@ -166,20 +205,36 @@ inline float blend (const float* v, const Weights& w)
     const Quad s = low * w.low + high * w.high;
     return (s[0] + s[1]) + (s[2] + s[3]);
 }
+// The same, in NEON where `neon` says the thread rounds as NEON does: the two products and their sum four lanes at
+// once, then the lanes added in blend's order.
+template <bool neon>
+__attribute__ ((always_inline)) inline float blendAs (const float* v, const Weights& w)
+{
+#if CORTEX_NEON32
+    if constexpr (neon)
+    {
+        const float32x4_t s = vaddq_f32 (vmulq_f32 (vld1q_f32 (v), (float32x4_t) w.low), vmulq_f32 (vld1q_f32 (v + 4), (float32x4_t) w.high));
+        const float32x2_t halves = vpadd_f32 (vget_low_f32 (s), vget_high_f32 (s)); // s0 + s1, s2 + s3
+        return vget_lane_f32 (vpadd_f32 (halves, halves), 0);
+    }
+#endif
+    return blend (v, w);
+}
 
-// The filter at `p` in cube `c`, Emphasis `emphasis` (-1..1), at sample rate `rate`.
-inline void design (const CubeTable& c, const Position& p, float emphasis, float rate, Design& d)
+// A sample rate's two constants for design(): pi over the rate, and log2 of 0.45 of the rate.
+struct RateConstants
+{
+    float rate = 0.0f, piOverRate = 0.0f, highest = 0.0f;
+};
+inline RateConstants rateConstantsOf (float rate) { return { rate, pi / rate, std::log2 (0.45f * rate) }; }
+
+// The filter at `p` in cube `c`, Emphasis `emphasis` (-1..1), for the sample rate `of` holds the constants of.
+template <bool neon>
+inline void designAs (const CubeTable& c, const Position& p, float emphasis, const RateConstants& of, Design& d)
 {
     const Weights w = weightsOf (p);
-    // The rate's two constants, kept from the last design at this rate on this thread (the sound designs on the
-    // audio thread, the screen on its own, and instances share neither; worked out again only when it changes;
-    // the same values either way, so the design is to the bit as it was).
-    struct RateConstants { float rate, piOverRate, highest; };
-    thread_local RateConstants cached {};
-    if (rate != cached.rate)
-        cached = { rate, pi / rate, std::log2 (0.45f * rate) };
-    const float qShift = emphasis * (emphasis < 0.0f ? emphasisWideOctaves : emphasisOctaves), piOverRate = cached.piOverRate;
-    const float lowest = 3.321928f, highest = cached.highest; // log2 of 10 Hz and of 0.45 of the rate
+    const float qShift = emphasis * (emphasis < 0.0f ? emphasisWideOctaves : emphasisOctaves), piOverRate = of.piOverRate;
+    const float lowest = 3.321928f, highest = of.highest; // log2 of 10 Hz and of 0.45 of the rate
     constexpr float leastLogQ = -3.321928f, mostLogQ = 6.321928f;     // log2 of minQ and maxQ
     static_assert (minQ == 0.1f && maxQ == 80.0f, "the log2 above are these");
     // Emphasis below 0 widens the bands; a wider boost would add as much more energy as it is wider (its energy goes
@@ -195,11 +250,11 @@ inline void design (const CubeTable& c, const Position& p, float emphasis, float
     for (int b = 0; b < c.bands; ++b)
     {
         const auto& f = c.band[b];
-        const float logAt = blend (f[logHz], w);
+        const float logAt = blendAs<neon> (f[logHz], w);
         const float hz = fastExp2 (std::clamp (logAt, lowest, highest));
         if (! c.sameQ[b])
         {
-            baseLogQ = blend (f[logQ], w);
+            baseLogQ = blendAs<neon> (f[logQ], w);
             effLogQ = std::clamp (baseLogQ + qShift, leastLogQ, mostLogQ);
             k = fastExp2 (-effLogQ); // 1 / Q
         }
@@ -208,7 +263,7 @@ inline void design (const CubeTable& c, const Position& p, float emphasis, float
         float bell = 0.0f;
         if (c.bell[b])
         {
-            float db = blend (f[bellDb], w);
+            float db = blendAs<neon> (f[bellDb], w);
             if (db > 0.0f && widen < 0.0f)
                 db = std::max (0.5f * db, db + widen);
             // A band pushed past the top of the audio band (0.45 of the rate) stays there, so its bell fades flat over
@@ -219,8 +274,8 @@ inline void design (const CubeTable& c, const Position& p, float emphasis, float
         }
         if (! c.sameMix[b])
         {
-            dry = blend (f[dryMix], w), lp = blend (f[lpMix], w);
-            bpMixAt = blend (f[bpMix], w), hp = blend (f[hpMix], w);
+            dry = blendAs<neon> (f[dryMix], w), lp = blendAs<neon> (f[lpMix], w);
+            bpMixAt = blendAs<neon> (f[bpMix], w), hp = blendAs<neon> (f[hpMix], w);
         }
         const float bp = bpMixAt + bell;
         // Emphasis above 0 sharpens resonant LP/HP peaks (unlike bells and BP, which scale by k = 1 / Q). Compensate
@@ -239,11 +294,22 @@ inline void design (const CubeTable& c, const Position& p, float emphasis, float
         d.band[b] = { a1, a2, a3, dry + hp, k * (bp - hp), lp - hp };
         d.g[b] = g, d.k[b] = k;
     }
-    const float gain = fastExp2 ((blend (c.gainDb, w) - std::min (emphTrimDb, 12.0f)) * dbToLog2), parallel = blend (c.dry, w);
+    const float gain = fastExp2 ((blendAs<neon> (c.gainDb, w) - std::min (emphTrimDb, 12.0f)) * dbToLog2), parallel = blendAs<neon> (c.dry, w);
     d.gain = gain;
     d.parallel = parallel;
     d.wet = gain * (1.0f - parallel);
     d.dryGain = gain * parallel;
+}
+
+// The filter at `p` in cube `c`, Emphasis `emphasis` (-1..1), at sample rate `rate`: the rate's constants are kept
+// from the last design at this rate on this thread (the screen designs on its own thread; the sound keeps its own in
+// its engine; worked out again only when the rate changes, and the same values either way).
+inline void design (const CubeTable& c, const Position& p, float emphasis, float rate, Design& d)
+{
+    thread_local RateConstants cached {};
+    if (rate != cached.rate)
+        cached = rateConstantsOf (rate);
+    designAs<false> (c, p, emphasis, cached, d);
 }
 
 // One sample through one band, on a lane of any width (a float here, engine.h's stereo pair in the sound):
