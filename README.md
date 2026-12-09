@@ -136,7 +136,8 @@ reach the sound at all. The values' fix alone fails 29 of these checks; six brok
 bank taken unchecked or its flag read before the count, the values taken only with mainChanged, a page input uncounted
 or its bank edit dropped, the copy without the sequences). The copy (about 1,550 values, twice) runs only in the block
 that takes a bank edit; across `tools/bench.sh`'s eight cases a block costs from 387 instructions fewer to 251 more than
-0.3.9's (worst 133,343 against 133,715, typical 55,756 against 55,739, standing still 39,142 against 38,891). The
+the build before the two load fixes, `8a767a2` (worst 133,343 against 133,715, typical 55,756 against 55,739, standing
+still 39,142 against 38,891). The
 desktop build's copy of 0.3.4 has the same change. Every fingerprint hash holds; 0.3.10 has not been run on the MPC or
 the SP-16.
 
@@ -145,7 +146,9 @@ build before that change, with its left and right in NEON written by hand ([Cost
 the part of that change that is not NEON (a level's gain kept while its dB stands still, a design put straight where
 the control step reads it): across `tools/bench.sh`'s eight cases its block then costs 149 (standing still) to 5,438
 (distorted) instructions fewer than with the load fixes alone (worst 129,041 against 133,343, typical 54,841 against
-55,756, standing still 38,993 against 39,142), and every fingerprint hash holds.
+55,756, standing still 38,993 against 39,142), and every fingerprint hash holds. Against release 0.3.9 itself,
+0.3.10's block is 1,900 (typical) to 16,075 (distorted) instructions shorter in those eight cases (worst 129,041
+against 137,445, typical 54,841 against 56,741, standing still 38,993 against 41,747).
 
 ## Donate
 
