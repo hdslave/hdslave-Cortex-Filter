@@ -23,7 +23,7 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
 
 - **Fixed for saved projects.** Parameter ids, preset keys and choice orders never change once released, because saved projects and presets refer to them.
   - Add new ones at the end.
-  - Ranges stay as they are too: the host stores bindings normalized to the range. The one knowing exception is the edit filter's Cube, which grows when a cube is added ("A new cube" below, and the README's Cubes section).
+  - Ranges stay as they are too: the host stores bindings normalized to the range. The one knowing exception is the edit filter's Cube, which grows when a cube is added ("A new cube" below, and the README's Cubes section). The owner chose that for 0.4.0 (2026-12-09) over a second Cube parameter with a fixed range: do not add one unasked.
 - **The sound is held to the bit** by `tests/fingerprint.txt`.
   - A refactor or speed-up must leave every hash unchanged. With `-ffp-contract=fast`, even reshaping a loop can change the last bit, so check after every edit.
   - Only a change meant to change the sound runs `make fingerprint-update`, and its commit says which hashes moved and why.
