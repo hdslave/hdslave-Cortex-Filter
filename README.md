@@ -141,7 +141,11 @@ desktop build's copy of 0.3.4 has the same change. Every fingerprint hash holds;
 the SP-16.
 
 On the SP-16, 0.3.10 also plays the same sound, to the bit, in 30% to 75% fewer instructions a callback than the
-build before that change, with its left and right in NEON written by hand ([Cost](#cost)).
+build before that change, with its left and right in NEON written by hand ([Cost](#cost)). The MPC's build takes
+the part of that change that is not NEON (a level's gain kept while its dB stands still, a design put straight where
+the control step reads it): across `tools/bench.sh`'s eight cases its block then costs 149 (standing still) to 5,438
+(distorted) instructions fewer than with the load fixes alone (worst 129,041 against 133,343, typical 54,841 against
+55,756, standing still 38,993 against 39,142), and every fingerprint hash holds.
 
 ## Donate
 
@@ -414,11 +418,11 @@ instruction a cycle):
 
 | Case | Instructions | Share of one A55 core |
 |---|---|---|
-| Worst: a seven-band cube, both sides apart, a fast LFO on all three axes, the envelope, Drive | about 137,000 | 2.9 % |
-| The same with the filter's distortion on both sides | about 167,000 | 3.5 % |
-| The same distorted, Acid Steps stepping every sixteenth | about 93,000 | 1.9 % |
-| Typical: a five-band cube moved by the LFO | about 57,000 | 1.2 % |
-| Standing still | about 42,000 | 0.9 % |
+| Worst: a seven-band cube, both sides apart, a fast LFO on all three axes, the envelope, Drive | about 129,000 | 2.7 % |
+| The same with the filter's distortion on both sides | about 151,000 | 3.1 % |
+| The same distorted, Acid Steps stepping every sixteenth | about 88,000 | 1.8 % |
+| Typical: a five-band cube moved by the LFO | about 55,000 | 1.1 % |
+| Standing still | about 39,000 | 0.8 % |
 
 On the SP-16 build, reusing identical band settings and skipping the distortion curve when both channels are within
 its linear range reduced average instructions per 128-frame block by 1.9% with a slow LFO, 3.8% in the moving
@@ -508,7 +512,7 @@ Since 0.3.3 the effect does not sleep while the envelope follower is still falli
 set: it asks Melodee to keep running it, so the follower falls as it would while sounding. Until what it follows is
 under −100 dB, a rest then costs what the table says (silence costs as much as sound) instead of nothing: about
 1.2 seconds after a full-scale sound at the default Env Release, about 23 seconds at the longest (at most about
-3.5 % of a core meanwhile, the worst case above). With the follower at rest or unread it sleeps as before, a
+3.1 % of a core meanwhile, the worst case above). With the follower at rest or unread it sleeps as before, a
 sequence running or not. hdslaveOS itself keeps the effect awake for the 10 seconds of its reported tail after a
 sound, so on the MPC this only adds time at the longest Env Releases (a fall over 10 seconds: Env Release above about
 0.87 s). The follower is not settled on waking instead, as the sequence and the LFO are: it falls a sample at a time

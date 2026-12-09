@@ -117,6 +117,10 @@ multiply-add.
   cache's reach (8 KiB a way), and what runs every time is a small part of them. A branch for a filter change, a
   load or a broken number is written `if CORTEX_SELDOM (...)`, so its code is laid away from that part. It changes
   no number. Do not run two `tools/sp16-audio.sh` or mutant runs at once: they share `build/sp16-audio/run`.
+- **The MPC plays this code too.** Only what sits behind `CORTEX_NEON32` is the unit's alone. The design into the
+  lanes, the cube table's order and the hints compile for the MPC as well: `tests/fingerprint.txt` holds its sound,
+  but its object and its block's cost change. After a change here run `./build.sh` and `tools/bench.sh` too, and
+  give the MPC's counts beside the unit's.
 - **Tried and set aside, twice:** the filter's design with four bands to a NEON register. It gave the same designs
   both times. With the registers in an array it took 967 to 1,819 instructions a design against 730 to 1,910 a band
   at a time. With named registers, the divisions done on the lanes where they lie and each series in a function of
