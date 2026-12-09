@@ -115,7 +115,7 @@ You may use these plug-ins to make, perform, record and sell music, including pa
 
 ## SP-16 effect editor
 
-Choose **Plugin** in an FX1, FX2, Send or Master slot and select **Cortex Filter**. The effect opens on its Cube page. Drag in the cube to change Morph and Frequency, or use the six parameter cards and the matching encoders. Tap the response plot on Cube to switch between time history and the morph landscape. Page tabs lead to the filter bank, sequence, triggers, modulation and output. Swipe a list to browse, then tap its selected row to edit. The selector turns and presses work on the active page. In the full-size hdslaveOS-SP16 editor, **Back** returns to the slot’s wet/dry control and **EDITOR** reopens Cortex. Older hosts use **SLOT MIX** to leave the editor.
+Choose **Plugin** in an FX1, FX2, Send or Master slot and select **Cortex Filter**. The effect opens on its Cube page. Drag in the cube to change Morph and Frequency, or use the six parameter cards and the matching encoders. Tap the response plot on Cube to switch between time history and the morph landscape. Page tabs lead to the filter bank, sequence, triggers, modulation and output. Swipe a list to browse, then tap its selected row to edit. The selector turns and presses work on the active page. In DriftOS 0.0.4-alpha and later, Cortex opens inside the Device Rack: tap the outward arrows for the full-size view, and **BACK** returns to the same device. In earlier builds, released as hdslaveOS-SP16, **Back** returns to the slot’s wet/dry control and **EDITOR** reopens Cortex. Older hosts use **SLOT MIX** to leave the editor.
 
 The Linux desktop test build is `build/CortexFilter.clap` from `./build.sh`. With the freesp16 ARM toolchain, `make sp16` produces `build/sp16/CortexFilter.clap` for the SP-16 Plugins directory. Both use the same CLAP ID and project state. The editor uses Barlow on its touch controls, licensed under the SIL Open Font License in `licenses/OFL-barlow.txt`.
 
@@ -123,7 +123,7 @@ The download is `hdslave-Cortex-Filter-freesp16-0.3.9.zip` in [release 0.3.9](ht
 
 The 0.3.8 source build keeps clocked filter sequences running through quiet passages so the selected filter and fade are ready as soon as input returns.
 
-In 0.3.9 the editor draws its text, wordmark and cube at their own size for hosts that show its 780 × 285 screen one canvas pixel per panel pixel, as hdslaveOS-SP16 does. An edit made on the page, a filter-bank field or a sequence step included, now marks the plug-in's state as changed once the gesture ends, so the host's next project save keeps it.
+In 0.3.9 the editor draws its text, wordmark and cube at their own size for hosts that show its 780 × 285 screen one canvas pixel per panel pixel, as DriftOS’s full-size view does. An edit made on the page, a filter-bank field or a sequence step included, now marks the plug-in's state as changed once the gesture ends, so the host's next project save keeps it.
 
 To create a stick ZIP after building, use a local [sp16plugins checkout](https://github.com/hdslave/sp16plugins).
 The ZIP contains `Plugins/CortexFilter.clap` and `PluginDocs/hdslave Cortex Filter-docs/`.
