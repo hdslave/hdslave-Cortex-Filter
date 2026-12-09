@@ -4,6 +4,8 @@
 // instance alike and paints that one whole on every frame, to check each partial paint against its rectangles and
 // against the whole picture.
 // It borrows the test host's plug-in instance, events and PNG writer by including tests/host.cpp with its main renamed.
+// CORTEX_FP_MODE=ftz in the environment runs it all in the thread mode DriftOS gives its audio thread, in which the
+// plug-in takes its NEON paths (the meters' peaks among them).
 #define main hostMain
 #include "../../tests/host.cpp"
 #undef main
@@ -20,6 +22,7 @@ static void label (const char* a, const char* b)
 
 int main (int argc, char** argv)
 {
+    setTestFpMode(); // CORTEX_FP_MODE=ftz: the sound in the mode DriftOS's audio thread runs in (tests/fpmode.h)
     if (argc < 3)
         return 2;
     void* library = dlopen (argv[1], RTLD_NOW | RTLD_LOCAL);

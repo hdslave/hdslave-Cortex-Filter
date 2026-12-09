@@ -8,9 +8,10 @@
 #   tools/sp16-paint.sh verify    every partial paint against its dirty rectangles and against a twin painted whole
 #   tools/sp16-paint.sh check     the counter itself, on a loop of known length
 #   tools/sp16-paint.sh hashes    a hash of every measured paint and picture, to compare two trees
-# SRC=other/tree measures that tree's source with this tree's driver.
+# SRC=other/tree measures that tree's source with this tree's driver. CORTEX_FP_MODE=ftz plays the sound in the
+# thread mode DriftOS's audio thread runs in.
 set -eu
 cd "$(dirname "$0")/.."
 CONTEXT=${DOCKER_CONTEXT:-colima-melodee}
 IMAGE=${SP16_IMAGE:-sp16-toolchain:gcc11-egl}
-exec docker --context "$CONTEXT" run --rm -v "$PWD:/work" -w /work "$IMAGE" sh tools/sp16-paint/run.sh "${1:-table}"
+exec docker --context "$CONTEXT" run --rm -e SRC -e CORTEX_FP_MODE -v "$PWD:/work" -w /work "$IMAGE" sh tools/sp16-paint/run.sh "${1:-table}"

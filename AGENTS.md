@@ -91,7 +91,7 @@ multiply-add.
 - **Nothing that moves a number on another processor.** A change whose proof leans on the A9 having no fused
   multiply-add (the early return in `glideTo`) sits behind `CORTEX_NEON32`.
 - **No C library call a band or a control step** where an instruction does: `nearest` (VCVTR) for `nearbyint`,
-  `wholeCycles` for `floor` and a 64-bit conversion. The LFO's sine and the envelope's logarithm are still calls,
+  `wholeCycles` for `floor` and a 64-bit conversion, a frame count under 2^32 made a double as 32 bits. The LFO's sine and the envelope's logarithm are still calls,
   because only the library gives the library's bits.
 - **Check it** with `tools/sp16-audio.sh`: the unit's object played as DriftOS plays an insert (44.1 kHz, 64
   frames), with guest instructions for every process call and a model of the A9's two L1 caches. Given two
@@ -102,10 +102,27 @@ multiply-add.
   two objects there in a mode that does not round to nearest.
 - **Tests.** `tests/sp16_parity.cpp` (in `make sp16-test`) runs an engine on the NEON step beside one on the scalar
   step, and the NEON blend beside the plain one, and compares every bit; the host tests run in both thread modes.
-  A new NEON path needs a case there, and a broken copy of it that the case catches.
-- **Tried and set aside:** the filter's design with four bands to a NEON register. It gave the same designs and no
-  fewer instructions than a band at a time with NEON blends (967 to 1,819 a design against 730 to 1,910): loading
-  its constants into every lane and moving lanes in and out cost what the lanes saved.
+  A new NEON path needs a case there, and a broken copy of it that the case catches. What both of its engines
+  share (anything not behind `roundsAsNeon`) it cannot tell apart: that is held by `make sp16-fingerprint` and by
+  comparing the object with the one before in `tools/sp16-audio.sh`. The page's meters take their peaks in NEON
+  too: `CORTEX_FP_MODE=ftz tools/sp16-paint.sh hashes` against the tree before shows them unchanged.
+- **A design goes straight to where a control step reads it.** `Engine::designAt` hands `designAs` an
+  `Engine::Into`, which puts a side's coefficients in its lane of `pairTarget` (both lanes while the sides are
+  one) and keeps only its levels. When the sides become one again with the left where it was, `tick` copies the
+  left lane to the right. `tools/sp16-audio.sh`'s `spread` scenes are there for that path.
+- **A line is a line.** `CubeTable`'s corner sets are 32 bytes on 32-byte boundaries, one line of the unit's data
+  cache each; keep that when its members change (a `static_assert` holds it). `tools/sp16-audio.sh profile` lists
+  the lines a callback touches.
+- **Seldom-taken branches say so.** `tick` and `pluginProcess` are several times as long as the instruction
+  cache's reach (8 KiB a way), and what runs every time is a small part of them. A branch for a filter change, a
+  load or a broken number is written `if CORTEX_SELDOM (...)`, so its code is laid away from that part. It changes
+  no number. Do not run two `tools/sp16-audio.sh` or mutant runs at once: they share `build/sp16-audio/run`.
+- **Tried and set aside, twice:** the filter's design with four bands to a NEON register. It gave the same designs
+  both times. With the registers in an array it took 967 to 1,819 instructions a design against 730 to 1,910 a band
+  at a time. With named registers, the divisions done on the lanes where they lie and each series in a function of
+  its own it took 846 to 1,611: up to 16% fewer on the seven- and four-band cubes, more on the two-, five- and
+  six-band ones, in a longer function. What a band takes from the cube (up to seven blends) and the Emphasis trim
+  stay scalar either way, and they are half of a design.
 
 ## Release packaging
 

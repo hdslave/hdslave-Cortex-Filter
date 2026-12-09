@@ -809,6 +809,20 @@ bool overQuiet (const float* x, uint32_t n)
     if (x == nullptr)
         return false;
     uint32_t i = 0;
+#if CORTEX_NEON32
+    // The same sixteen at a time, four to a NEON compare. Whatever the thread's mode it answers as the loop below:
+    // not-a-number is over nothing in both, and a number NEON takes for 0 is far under the level.
+    const float32x4_t level = vdupq_n_f32 (hostQuietLevel);
+    for (; i + 16 <= n; i += 16)
+    {
+        uint32x4_t over = aboveQuad (vabsq_f32 (vld1q_f32 (x + i)), level);
+        over = vorrq_u32 (over, aboveQuad (vabsq_f32 (vld1q_f32 (x + i + 4)), level));
+        over = vorrq_u32 (over, aboveQuad (vabsq_f32 (vld1q_f32 (x + i + 8)), level));
+        over = vorrq_u32 (over, aboveQuad (vabsq_f32 (vld1q_f32 (x + i + 12)), level));
+        if (anyQuad (over))
+            return true;
+    }
+#else
     for (; i + 16 <= n; i += 16)
     {
         bool over = false;
@@ -817,6 +831,7 @@ bool overQuiet (const float* x, uint32_t n)
         if (over)
             return true;
     }
+#endif
     for (; i < n; ++i)
         if (std::fabs (x[i]) > hostQuietLevel)
             return true;
@@ -827,7 +842,8 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
 {
     auto& p = of (plugin);
     [[maybe_unused]] FlushDenormals flush;
-    p.engine.roundsAsNeon (threadRoundsAsNeon());
+    [[maybe_unused]] const bool asNeon = threadRoundsAsNeon();
+    p.engine.roundsAsNeon (asNeon);
     const uint32_t frames = process->frames_count;
     if (process->audio_outputs_count < 1 || process->audio_outputs[0].channel_count < 1 || process->audio_outputs[0].data32 == nullptr
         || process->audio_outputs[0].data32[0] == nullptr
@@ -857,7 +873,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     bool bankSet = false, take = false;
     float now[paramCount];
     uint32_t settleAt = 0;
-    if (mainSet || bankPending)
+    if CORTEX_SELDOM (mainSet || bankPending)
     {
         const uint32_t count = p.loadCount.load (std::memory_order_acquire);
         // The bank's flag only after the count: endMain sets it before it makes the count even, so a count that ends a
@@ -895,7 +911,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     const Engine::SongNow song = songOf (process->transport);
     const int64_t steady = process->steady_time;
     bool woke = false;
-    if (steady >= 0 && p.steadyNext >= 0 && steady > p.steadyNext)
+    if CORTEX_SELDOM (steady >= 0 && p.steadyNext >= 0 && steady > p.steadyNext)
     {
         const uint64_t gap = (uint64_t) (steady - p.steadyNext);
         const bool gated = (double) p.quietFrames >= hostGateSeconds * (double) p.engine.sampleRate() - 0.5;
@@ -907,7 +923,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     // The values the main thread changed, taken above (looked through only when it wrote some, or the bank). A state
     // among them settles its glides: its values land at once.
     bool settled = false;
-    if (take)
+    if CORTEX_SELDOM (take)
     {
         for (uint32_t i = 0; i < paramCount; ++i)
             if (now[i] != p.applied[i])
@@ -915,7 +931,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         settled = settleAt != p.settleTaken;
         p.settleTaken = settleAt;
     }
-    if (settled)
+    if CORTEX_SELDOM (settled)
         p.engine.settle();
 
     // Events at the block's first frame come first, with the page's triggers and wheel (the sequencer's Inc, Dec,
@@ -966,9 +982,27 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     // The page's input and output meters, only while it is being painted: the loudest sample of each side.
     const bool metering = p.feed.frames.load (std::memory_order_relaxed) < p.meterUntilFrame.load (std::memory_order_relaxed);
     p.engine.bendMetering (metering);
-    auto peak = [frames] (const float* x) {
+    auto peak = [frames, asNeon] (const float* x) {
         float m = 0.0f;
-        for (uint32_t i = 0; x != nullptr && i < frames; ++i)
+        uint32_t i = 0;
+#if CORTEX_NEON32
+        // Where the thread rounds as NEON does: four loudest-so-far side by side, each lane taking a sample that is
+        // over its own (not-a-number is over nothing, as std::max below leaves one out), then the loudest of the
+        // four. The loudest is the same number in whatever order it is looked for.
+        if (asNeon && x != nullptr)
+        {
+            float32x4_t most = vdupq_n_f32 (0.0f);
+            for (; i + 4 <= frames; i += 4)
+            {
+                const float32x4_t a = vabsq_f32 (vld1q_f32 (x + i));
+                most = vbslq_f32 (aboveQuad (a, most), a, most);
+            }
+            m = std::max (std::max (vgetq_lane_f32 (most, 0), vgetq_lane_f32 (most, 1)), std::max (vgetq_lane_f32 (most, 2), vgetq_lane_f32 (most, 3)));
+        }
+#else
+        (void) asNeon;
+#endif
+        for (; x != nullptr && i < frames; ++i)
             m = std::max (m, std::fabs (x[i]));
         return m;
     };

@@ -25,6 +25,11 @@
 #define CORTEX_NEON32 0
 #endif
 
+// A branch seldom taken (a filter changing, a load, a broken number): told to the compiler, which then lays that
+// branch's code away from the code every control step and callback runs, so that code sits together in the
+// instruction cache instead of spread through a function several times the cache's reach. It changes no number.
+#define CORTEX_SELDOM(condition) (__builtin_expect (!! (condition), 0))
+
 namespace cortex
 {
 constexpr float pi = 3.14159265358979f;
@@ -42,13 +47,16 @@ struct Position
 enum Field { logHz, logQ, dryMix, lpMix, bpMix, hpMix, bellDb, blendFieldCount };
 struct CubeTable
 {
+    // A band's setting at the eight corners is 32 bytes, laid on 32-byte boundaries: one line of the SP-16's data
+    // cache for each setting a design blends, where a table laid a few bytes off put each across two.
+    alignas (32) float band[maxBands][blendFieldCount][8] {};
+    float gainDb[8] {}, dry[8] {};
     int bands = 0; // bands some corner uses; the rest pass everything everywhere and are skipped
-    float band[maxBands][blendFieldCount][8] {};
     bool sameQ[maxBands] {}, sameMix[maxBands] {}; // all eight corners match the preceding band
     bool bell[maxBands] {}; // some corner has a bell on the band
     bool tailLowpass = false; // last band is a pure low pass at every corner (distortion saturates before it)
-    float gainDb[8] {}, dry[8] {};
 };
+static_assert (alignof (CubeTable) == 32 && sizeof (CubeTable) % 32 == 0 && sizeof (float[8]) == 32, "a corner set a cache line");
 
 inline bool atRest (const Band& b) { return b.dry == 1.0f && b.lp == 0.0f && b.bp == 0.0f && b.hp == 0.0f && b.bellDb == 0.0f; }
 inline bool isPureLowpass (const Band& b) { return b.dry == 0.0f && b.lp > 0.0f && b.bp == 0.0f && b.hp == 0.0f && b.bellDb == 0.0f; }
@@ -129,16 +137,18 @@ inline Nearest nearest (float x)
 #endif
 }
 
-// 2^x for |x| < 126, to about 1e-7: 2^round(x) from the float's exponent bits, 2^f for |f| <= 1/2 from its series.
-inline float fastExp2 (float x)
+// 2^x for an x already within -126..126, to about 1e-7: 2^round(x) from the float's exponent bits, 2^f for
+// |f| <= 1/2 from its series.
+inline float fastExp2Within (float x)
 {
-    x = std::clamp (x, -126.0f, 126.0f);
     const Nearest n = nearest (x);
     const float f = (x - n.value) * 0.6931471805599453f; // e^f now
     const float p = 1.0f + f * (1.0f + f * (0.5f + f * (1.0f / 6.0f + f * (1.0f / 24.0f + f * (1.0f / 120.0f + f * (1.0f / 720.0f + f * (1.0f / 5040.0f)))))));
     union { uint32_t bits; float value; } scale { (uint32_t) (n.whole + 127) << 23 };
     return p * scale.value;
 }
+// 2^x for any x, held to -126..126.
+inline float fastExp2 (float x) { return fastExp2Within (std::clamp (x, -126.0f, 126.0f)); }
 
 // tan(w) for 0 <= w <= 1.42 (a band's pi f / rate, f up to 0.45 of the rate), to about 1e-6 (the cosine near the top
 // is small, 0.16, so its rounding weighs most there): sin over cos, each from its series.
@@ -179,6 +189,12 @@ struct Design
     float g[maxBands] {}, k[maxBands] {};
     float wet = 1.0f, dryGain = 0.0f, gain = 1.0f, parallel = 0.0f;
     bool tailLowpass = false;
+    // Where designAs puts a band (the sound has a place of its own for one: Engine::designAt).
+    void setBand (int b, float a1, float a2, float a3, float m0, float m1, float m2, float gOf, float kOf)
+    {
+        band[b] = { a1, a2, a3, m0, m1, m2 };
+        g[b] = gOf, k[b] = kOf;
+    }
 };
 
 // The corners' weights, four to a vector (a NEON register on the MPC), and a value blended by them: eight corners in
@@ -228,9 +244,10 @@ struct RateConstants
 };
 inline RateConstants rateConstantsOf (float rate) { return { rate, pi / rate, std::log2 (0.45f * rate) }; }
 
-// The filter at `p` in cube `c`, Emphasis `emphasis` (-1..1), for the sample rate `of` holds the constants of.
-template <bool neon>
-inline void designAs (const CubeTable& c, const Position& p, float emphasis, const RateConstants& of, Design& d)
+// The filter at `p` in cube `c`, Emphasis `emphasis` (-1..1), for the sample rate `of` holds the constants of, into
+// `d`: a Design, or anything else that takes its bands through setBand and has its other members.
+template <bool neon, class Into = Design>
+inline void designAs (const CubeTable& c, const Position& p, float emphasis, const RateConstants& of, Into& d)
 {
     const Weights w = weightsOf (p);
     const float qShift = emphasis * (emphasis < 0.0f ? emphasisWideOctaves : emphasisOctaves), piOverRate = of.piOverRate;
@@ -247,16 +264,21 @@ inline void designAs (const CubeTable& c, const Position& p, float emphasis, con
     float dry = 0.0f, lp = 0.0f, bpMixAt = 0.0f, hp = 0.0f;
     d.bands = c.bands;
     d.tailLowpass = c.tailLowpass;
+    // A band's frequency and 1 / Q are powers of 2 whose exponents are already held where fastExp2 would hold
+    // them: the frequency's to `highest` or 126, whichever is less (the two clamps, one inside the other, as one),
+    // Q's to the constants above. So they skip fastExp2's own clamp, which would hand them back.
+    const float highestPower = std::min (highest, 126.0f);
+    static_assert (-leastLogQ <= 126.0f && mostLogQ <= 126.0f && 3.321928f >= -126.0f, "exponents fastExp2 would leave alone");
     for (int b = 0; b < c.bands; ++b)
     {
         const auto& f = c.band[b];
         const float logAt = blendAs<neon> (f[logHz], w);
-        const float hz = fastExp2 (std::clamp (logAt, lowest, highest));
+        const float hz = fastExp2Within (std::clamp (logAt, lowest, highestPower));
         if (! c.sameQ[b])
         {
             baseLogQ = blendAs<neon> (f[logQ], w);
             effLogQ = std::clamp (baseLogQ + qShift, leastLogQ, mostLogQ);
-            k = fastExp2 (-effLogQ); // 1 / Q
+            k = fastExp2Within (-effLogQ); // 1 / Q
         }
         const float g = fastTan (hz * piOverRate);
         const float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
@@ -291,8 +313,7 @@ inline void designAs (const CubeTable& c, const Position& p, float emphasis, con
                     emphTrimDb += 3.0103f * growth * lphp;
             }
         }
-        d.band[b] = { a1, a2, a3, dry + hp, k * (bp - hp), lp - hp };
-        d.g[b] = g, d.k[b] = k;
+        d.setBand (b, a1, a2, a3, dry + hp, k * (bp - hp), lp - hp, g, k);
     }
     const float gain = fastExp2 ((blendAs<neon> (c.gainDb, w) - std::min (emphTrimDb, 12.0f)) * dbToLog2), parallel = blendAs<neon> (c.dry, w);
     d.gain = gain;

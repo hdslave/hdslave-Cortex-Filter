@@ -140,7 +140,7 @@ that takes a bank edit; across `tools/bench.sh`'s eight cases a block costs from
 desktop build's copy of 0.3.4 has the same change. Every fingerprint hash holds; 0.3.10 has not been run on the MPC or
 the SP-16.
 
-On the SP-16, 0.3.10 also plays the same sound, to the bit, in 27% to 74% fewer instructions a callback than the
+On the SP-16, 0.3.10 also plays the same sound, to the bit, in 30% to 75% fewer instructions a callback than the
 build before that change, with its left and right in NEON written by hand ([Cost](#cost)).
 
 ## Donate
@@ -435,8 +435,12 @@ rounded through the C library's `nearbyint` up to three times a band. Now:
 - a control step's frames run in NEON written by hand (`Engine::runStep`): the same sums and products in the same
   order, a band at a time over the step's eight frames, the coefficients and state read and written where they
   live, one loop for every count of bands;
-- the design rounds with the one instruction that rounds as the thread does, blends the cube's corners in NEON, and
-  keeps a level's gain while its dB stands still;
+- the design rounds with the one instruction that rounds as the thread does, blends the cube's corners in NEON,
+  keeps a level's gain while its dB stands still, and puts a side's coefficients straight where the control step
+  reads them, with no copy kept beside them;
+- a band's setting at the cube's eight corners lies on one line of the data cache, where it lay across two; the
+  branches seldom taken (a filter changing, a load) are laid away from the code every control step runs; and the
+  page's meters and the host's quiet check look at four samples at a time;
 - NEON on this processor always rounds to nearest and flushes denormals to zero, so the plug-in reads the thread's
   mode at each call and takes these paths only when it is that mode, as DriftOS sets its audio thread; in any other
   mode it plays through the scalar code.
@@ -447,32 +451,30 @@ Cortex-A9 QEMU against the toolchain's glibc 2.13 sysroot, compared with `989f5c
 
 | Scene | Instructions | of them in the C library | Data lines touched | Code lines touched |
 | --- | ---: | ---: | ---: | ---: |
-| Init | 20,555 → 15,043 | 2 → 1 | 150 → 148 | 318 → 322 |
-| Talking Loop | 198,805 → 64,579 | 52,885 → 16,938 | 330 → 244 | 952 → 500 |
-| Wide Space (left and right apart) | 185,574 → 72,798 | 67,098 → 24,934 | 283 → 225 | 843 → 518 |
-| Chord Glow | 169,707 → 44,571 | 29,194 → 1 | 317 → 232 | 903 → 446 |
-| Acid Sequence | 117,011 → 50,184 | 40,135 → 15,662 | 264 → 228 | 776 → 552 |
-| A cube standing still | 37,771 → 20,515 | 1,479 → 1 | 169 → 156 | 381 → 322 |
-| Seven bands, both sides apart, everything moving, Drive | 274,158 → 100,680 | 103,218 → 34,726 | 343 → 261 | 1,000 → 530 |
-| The same with the filter's distortion | 324,573 → 107,388 | 115,410 → 34,727 | 341 → 262 | 989 → 554 |
+| Init | 20,555 → 14,288 | 2 → 1 | 149 → 146 | 318 → 294 |
+| Talking Loop | 198,805 → 61,518 | 52,885 → 16,938 | 330 → 224 | 952 → 462 |
+| Wide Space (left and right apart) | 185,574 → 70,219 | 67,098 → 24,934 | 283 → 204 | 843 → 478 |
+| Chord Glow | 169,707 → 41,872 | 29,194 → 1 | 317 → 212 | 903 → 405 |
+| Acid Sequence | 117,011 → 48,277 | 40,135 → 15,662 | 264 → 216 | 776 → 535 |
+| A cube standing still | 37,771 → 19,760 | 1,479 → 1 | 167 → 154 | 381 → 294 |
+| Seven bands, both sides apart, everything moving, Drive | 274,158 → 97,109 | 103,218 → 34,726 | 342 → 234 | 1,000 → 505 |
+| The same with the filter's distortion | 324,573 → 103,793 | 115,410 → 34,727 | 340 → 234 | 989 → 528 |
 
-Every one of the 23 scenes measured (the fifteen factory presets and eight settings made to cost) takes fewer
-instructions in every callback, from 27% fewer (Init) to 74% (Chord Glow), and all 23 give the same output samples
-from both objects. What is left in the C library is mostly the LFO's sine and the envelope's logarithm, which stay
-calls because only the library gives the library's bits; that sysroot's library does its arithmetic in software, so
-those calls weigh more here than they may on a unit. In the mode a thread starts in, which DriftOS's audio thread is
-not in, the object plays through its scalar loop: the same samples again, the eighteen scenes with something moving
-10% to 26% shorter than before (the design's and the control step's share), the five with nothing moving 0.2% to
-1.4% longer.
+Every one of the 25 scenes measured (the fifteen factory presets and ten settings made to cost, or to reach a
+corner of the code) takes fewer instructions in every callback, from 30% fewer (Init) to 75% (Chord Glow), and all
+25 give the same output samples from both objects. What is left in the C library is mostly the LFO's sine and the
+envelope's logarithm, which stay calls because only the library gives the library's bits; that sysroot's library
+does its arithmetic in software, so those calls weigh more here than they may on a unit. In the mode a thread
+starts in, which DriftOS's audio thread is not in, the object plays through its scalar loop: the same samples
+again, every scene 0.5% to 27% shorter than before (the design's and the control step's share).
 
 The model also runs each cache with only the plug-in's own callbacks in it, which shows what does not fit even
 undisturbed. The old object then missed its code about 1,300 times a callback on Talking Loop and 1,600 on the
 seven-band scene (its loops, unrolled for each count of bands, did not sit together in a four-way cache); now about
-10 and 20. Its data fits either way: under one miss a callback in every scene now, as in most before (the two
-stepping scenes had 14 and 40). These figures move with where the object and the stack happen to lie, and two went
-the other way: Hit Steps' code misses (5 to 15 a callback) and the most data misses any one callback of Bar Gate
-takes (4 to 7). A unit's caches also hold whatever else the sampler runs between calls, and none of this is a time:
-physical SP-16 callback timing remains unmeasured.
+30 and 240. Its data fits either way: under one miss a callback in every scene now, as in most before (the two
+stepping scenes had 14 and 40). These figures move with where the object, the C library and the stack happen to
+lie, and one went the other way: Hit Steps' code misses (4 to 80 a callback). A unit's caches also hold whatever
+else the sampler runs between calls, and none of this is a time: physical SP-16 callback timing remains unmeasured.
 
 After 0.3.9 the SP-16 editor is also drawn for a screen shown one canvas pixel to one panel pixel:
 

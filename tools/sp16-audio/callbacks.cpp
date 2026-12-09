@@ -33,8 +33,10 @@ const char* const presets[] = { "init", "talking-loop", "phase-drift", "envelope
 // turned by the host seven frames into every callback (a knob held and turned, or automation). page: distort with the
 // SP-16 editor open and painted once a second, so its meters are kept (the paints themselves are not counted).
 // count-in: typical from the middle of Morph, with the song before its top for the first half of the run (a count-in),
-// so the synced LFO's place is below zero.
-const char* const made[] = { "still", "typical", "worst", "distort", "sequence", "knob", "page", "count-in" };
+// so the synced LFO's place is below zero. spread: a cube standing still at Morph 0 with Spread turned up and back to
+// nothing every half second, so the two sides part and become one again with the left where it was; spread-moving:
+// the same under typical's LFO from the middle of Morph.
+const char* const made[] = { "still", "typical", "worst", "distort", "sequence", "knob", "page", "count-in", "spread", "spread-moving" };
 
 struct Events
 {
@@ -141,7 +143,7 @@ int main (int argc, char** argv)
 
     Events first, none, turned;
     bool known = false, knob = false, page = false;
-    const bool countIn = scene == "count-in";
+    const bool countIn = scene == "count-in", parting = scene == "spread" || scene == "spread-moving";
     if (scene.rfind ("preset-", 0) == 0)
     {
         const auto* load = static_cast<const clap_plugin_preset_load*> (plugin->get_extension (plugin, CLAP_EXT_PRESET_LOAD));
@@ -152,7 +154,7 @@ int main (int argc, char** argv)
         using namespace cortex::ParamId;
         const bool busy = scene == "worst" || scene == "distort" || scene == "sequence" || scene == "page";
         const bool bent = scene == "distort" || scene == "sequence" || scene == "page";
-        known = busy || scene == "still" || scene == "typical" || scene == "knob" || scene == "count-in";
+        known = busy || scene == "still" || scene == "typical" || scene == "knob" || scene == "count-in" || parting;
         knob = scene == "knob", page = scene == "page";
         if (busy)
         {
@@ -169,10 +171,12 @@ int main (int argc, char** argv)
         }
         else if (scene == "still")
             first.add (filter, 5, 0), first.add (morph, 0.4, 0);
+        else if (scene == "spread")
+            first.add (filter, 7, 0);
         else
         {
             first.add (filter, 7, 0), first.add (lfoSync, 4, 0), first.add (lfoMorph, 0.5, 0);
-            if (countIn) // Morph in the middle, so the LFO's swing below it is heard too
+            if (countIn || parting) // Morph in the middle, so the LFO's swing below it is heard too
                 first.add (morph, 0.5, 0);
         }
     }
@@ -229,6 +233,13 @@ int main (int argc, char** argv)
         t.tempo = 120.0;
         const double beats = (double) (b * block) * 2.0 / rate - (countIn ? seconds : 0.0); // 120 bpm
         t.song_pos_beats = (clap_beattime) std::llround (beats * (double) CLAP_BEATTIME_FACTOR);
+        if (parting && b % 344 == 0) // every half second: apart, then one again
+        {
+            turned.list.clear();
+            turned.add (cortex::ParamId::spread, b / 344 % 2 == 0 ? 0.6 : 0.0, 0);
+        }
+        else if (parting)
+            turned.list.clear();
         if (knob) // a triangle between 0.1 and 0.9, two seconds a lap
         {
             const double lap = (double) (b % 1378) / 1378.0;
@@ -247,7 +258,9 @@ int main (int argc, char** argv)
         p.transport = &t;
         p.audio_inputs = &input, p.audio_inputs_count = 1;
         p.audio_outputs = &output, p.audio_outputs_count = 1;
-        p.in_events = b == 0 ? &first.in : (knob ? &turned.in : &none.in);
+        if (b == 0 && parting)
+            first.list.insert (first.list.end(), turned.list.begin(), turned.list.end());
+        p.in_events = b == 0 ? &first.in : (knob || parting ? &turned.in : &none.in);
         p.out_events = &out;
         bench_begin();
         plugin->process (plugin, &p);
