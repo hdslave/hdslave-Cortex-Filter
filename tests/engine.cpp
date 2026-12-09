@@ -814,22 +814,22 @@ void testSequencerEngine()
         Song s;
         s.playing = false;
         Store& st = s.e.bank();
-        nullFilter (st, 40, 0.01f, 0.05f), nullFilter (st, 41, 0.1f, 0.01f);
-        program (st, 9, { stepFade + (scaled ? 6 : 5), 40, 41 });
-        s.e.set (ParamId::sequence, 9), s.e.set (ParamId::filter, 40);
+        nullFilter (st, 60, 0.01f, 0.05f), nullFilter (st, 61, 0.1f, 0.01f);
+        program (st, 9, { stepFade + (scaled ? 6 : 5), 60, 61 });
+        s.e.set (ParamId::sequence, 9), s.e.set (ParamId::filter, 60);
         s.e.reset();
         s.level (0.5f);
         s.run (4800);
         std::vector<float> out;
-        s.e.trigger (0); // to filter 40: no change
-        s.e.trigger (0); // the next run's first step: to 41
+        s.e.trigger (0); // to filter 60: no change
+        s.e.trigger (0); // the next run's first step: to 61
         s.run (8);
         s.run (48000, &out);
         const double k = scaled ? 2.0 : 1.0, exit = 0.05 * 48000 * k, enter = 0.1 * 48000 * k;
         NEAR (out[(size_t) (exit / 2)], 0.25, 0.01);
         NEAR (out[(size_t) (exit + enter / 2)], 0.25, 0.01);
         CHECK (out[(size_t) (exit + enter + 100)] == 0.5f);
-        CHECK (s.e.slotNow() == 41);
+        CHECK (s.e.slotNow() == 61);
     }
 }
 
@@ -1191,8 +1191,8 @@ void testFilterSettings()
     {
         Engine e;
         e.prepare (48000.0, 512);
-        e.bank().setField (40, fieldCube, 0.0f), e.bank().setField (40, fieldGainLeft, -6.0f), e.bank().setField (40, fieldGainRight, 6.0f);
-        e.set (ParamId::filter, 40);
+        e.bank().setField (60, fieldCube, 0.0f), e.bank().setField (60, fieldGainLeft, -6.0f), e.bank().setField (60, fieldGainRight, 6.0f);
+        e.set (ParamId::filter, 60);
         e.reset();
         std::vector<float> in (4800, 0.1f);
         e.render (in.data(), in.data(), l.data(), r.data(), 4800);
@@ -1275,7 +1275,8 @@ void testFilterSettings()
         CHECK (std::strcmp (st.name (17), "Deep Acid") == 0 && st.cubeOf (32) == -1 && st.used (32));
         st.copy (17, 50);
         CHECK (st.used (50) && std::strcmp (st.name (50), "Deep Acid") == 0 && st.field (50, fieldFreqOffset) == -30.0f);
-        CHECK (st.emptyAfter (49) == 51 && st.emptyAfter (64) == 33 && st.usedFrom (32, 1) == 50 && st.usedFrom (50, -1) == 32);
+        CHECK (st.emptyAfter (49) == 51 && st.emptyAfter (64) == factoryFilterCount + 1 && st.usedFrom (factoryFilterCount, 1) == 50
+               && st.usedFrom (50, -1) == factoryFilterCount);
         st.factorySlot (50);
         CHECK (! st.used (50));
         // copySound brings over everything the sound reads, as one change: every filter's fields and whether it is in
@@ -1450,17 +1451,17 @@ void testVerifiedFixes()
         Song s;
         s.playing = false;
         Store& st = s.e.bank();
-        nullFilter (st, 40, 0.003f, 0.2f), nullFilter (st, 41, 0.003f, 0.003f), nullFilter (st, 42, 0.003f, 0.003f);
-        s.e.set (ParamId::filter, 40);
+        nullFilter (st, 60, 0.003f, 0.2f), nullFilter (st, 61, 0.003f, 0.003f), nullFilter (st, 62, 0.003f, 0.003f);
+        s.e.set (ParamId::filter, 60);
         s.e.reset();
         s.level (0.5f);
         s.run (4800);
-        s.e.set (ParamId::filter, 41);
-        s.run (2400); // halfway down 40's 0.2 s Exit
-        s.e.set (ParamId::filter, 42);
+        s.e.set (ParamId::filter, 61);
+        s.run (2400); // halfway down 60's 0.2 s Exit
+        s.e.set (ParamId::filter, 62);
         std::vector<float> out;
         s.run (48000, &out);
-        CHECK (s.e.slotNow() == 42);
+        CHECK (s.e.slotNow() == 62);
         CHECK (out.back() == 0.5f);
     }
     // Mix 0 over a broken input: nothing not-a-number or past the limit's ceiling comes out.
@@ -1780,6 +1781,163 @@ void testSp16Plot()
     CHECK (std::all_of (editor->timeRows[1], editor->timeRows[1] + Editor::plotCols, [] (uint8_t r) { return r == 0; }));
 }
 
+// The six cubes after the first sixteen: what each is for, read off its response.
+void testLaterCubes()
+{
+    const float rate = 48000.0f;
+    auto at = [&] (int cube, Position p, float hz) {
+        Design d;
+        design (cubeTable (cube), p, 0.0f, rate, d);
+        return (double) responseDb (d, hz, rate);
+    };
+    // Each has its place in the list for good, and the factory's filter that is it as it is.
+    const char* const names[6] = { "Low To High", "Band Stop", "Steep Wall", "Peak Sweep", "Octave Bank", "Speaker Box" };
+    CHECK (cubeCount == 22);
+    for (int k = 0; k < 6; ++k)
+        CHECK (std::strcmp (cubeNames[16 + k], names[k]) == 0 && plainFilterOf (16 + k) == 33 + k);
+    for (int c = 0; c < 16; ++c)
+        CHECK (plainFilterOf (c) == c + 1);
+    {
+        Store st;
+        CHECK (st.cubeOf (33) == 16 && st.cubeOf (38) == 21 && std::strcmp (st.name (35), "Steep Wall") == 0);
+        CHECK (std::strcmp (st.name (39), "Kill Lows") == 0 && st.cubeOf (39) == 18 && st.field (39, fieldMorphGain) == 5.0f);
+        CHECK (std::strcmp (st.name (44), "Driven Box") == 0 && st.cubeOf (44) == 21 && st.field (44, fieldDistLeft) == 12.0f);
+        CHECK (factoryFilterCount == 44 && ! st.used (45));
+    }
+    const int lowToHigh = 16, bandStop = 17, wall = 18, peakSweep = 19, octaveBank = 20, speaker = 21;
+    // Low To High: a low pass at one end, a high pass at the other; halfway the two make a notch at the cutoff
+    // (707 Hz with Freq at its middle), 6 dB down either side of it.
+    CHECK (at (lowToHigh, { 0, 0.5f, 0 }, 60.0f) > -0.1 && at (lowToHigh, { 0, 0.5f, 0 }, 8000.0f) < -40.0);
+    CHECK (at (lowToHigh, { 1, 0.5f, 0 }, 8000.0f) > -0.1 && at (lowToHigh, { 1, 0.5f, 0 }, 60.0f) < -40.0);
+    CHECK (at (lowToHigh, { 0.5f, 0.5f, 0 }, 707.1f) < -40.0);
+    NEAR (at (lowToHigh, { 0.5f, 0.5f, 0 }, 40.0f), -6.02, 0.1);
+    NEAR (at (lowToHigh, { 0.5f, 0.5f, 0 }, 12000.0f), -6.02, 0.1);
+    CHECK (at (lowToHigh, { 0, 0.5f, 1 }, 707.1f) > at (lowToHigh, { 0, 0.5f, 0 }, 707.1f) + 8.0); // Transform's peak at the cutoff
+    // Band Stop: never above the input, a wide cut at one end of Morph and a narrow one at the other.
+    for (float hz : { 30.0f, 200.0f, 707.1f, 3000.0f, 15000.0f })
+        for (float m : { 0.0f, 0.5f, 1.0f })
+            CHECK (at (bandStop, { m, 0.5f, 0.5f }, hz) < 0.01);
+    CHECK (at (bandStop, { 0, 0.5f, 0 }, 500.0f) < -12.0 && at (bandStop, { 0, 0.5f, 0 }, 1000.0f) < -12.0 && at (bandStop, { 0, 0.5f, 0 }, 707.1f) < -12.0);
+    CHECK (at (bandStop, { 1, 0.5f, 0 }, 707.1f) < -30.0 && at (bandStop, { 1, 0.5f, 0 }, 500.0f) > -1.0 && at (bandStop, { 1, 0.5f, 0 }, 1000.0f) > -1.0);
+    CHECK (at (bandStop, { 1, 0.5f, 1 }, 707.1f) > -1.0 && at (bandStop, { 1, 0.5f, 1 }, 353.6f) < -30.0 && at (bandStop, { 1, 0.5f, 1 }, 1414.2f) < -30.0);
+    // Steep Wall: the middle of Morph is open wherever Freq and Transform are; its ends keep one side of the
+    // crossover (100 Hz to 6.4 kHz with Freq, 3 dB down there) and are 24 or 36 dB an octave down the other.
+    for (float y : { 0.0f, 0.3f, 0.5f, 1.0f })
+        for (float z : { 0.0f, 0.5f, 1.0f })
+            for (float hz : { 40.0f, 100.0f, 1000.0f, 6400.0f, 16000.0f })
+                CHECK (std::fabs (at (wall, { 0.5f, y, z }, hz)) < 1.0);
+    for (float z : { 0.0f, 1.0f })
+    {
+        const double perOctave = z == 0.0f ? 24.0 : 36.0;
+        NEAR (at (wall, { 0, 0, z }, 100.0f), -3.01, 0.1);
+        NEAR (at (wall, { 1, 1, z }, 6400.0f), -3.01, 0.1);
+        NEAR (at (wall, { 0, 0.5f, z }, 800.0f), -3.01, 0.1);
+        NEAR (at (wall, { 1, 0.5f, z }, 800.0f), -3.01, 0.1);
+        NEAR (at (wall, { 0, 0.5f, z }, 3200.0f), -2.0 * perOctave, 1.5); // two octaves off (a little more near the top of the band)
+        NEAR (at (wall, { 1, 0.5f, z }, 200.0f), -2.0 * perOctave, 1.5);
+        CHECK (at (wall, { 0, 0.5f, z }, 200.0f) > -0.1 && at (wall, { 1, 0.5f, z }, 3200.0f) > -0.1);
+        for (int i = 0; i <= 40; ++i) // nowhere above the input: the edges are flat to their corners
+            for (float m : { 0.0f, 0.2f, 0.8f, 1.0f })
+                CHECK (at (wall, { m, 0.5f, z }, 20.0f * std::pow (1000.0f, i / 40.0f)) < 0.05);
+    }
+    // Peak Sweep: a boost at one end, the same cut at the other, flat halfway; Transform narrows it.
+    NEAR (at (peakSweep, { 0, 0.5f, 0 }, 707.1f) - at (peakSweep, { 0, 0.5f, 0 }, 30.0f), 12.0, 0.3);
+    NEAR (at (peakSweep, { 1, 0.5f, 0 }, 707.1f) - at (peakSweep, { 1, 0.5f, 0 }, 30.0f), -12.0, 0.3);
+    for (float z : { 0.0f, 1.0f })
+        for (float hz : { 30.0f, 500.0f, 707.1f, 1000.0f, 15000.0f })
+            NEAR (at (peakSweep, { 0.5f, 0.5f, z }, hz), at (peakSweep, { 0.5f, 0.5f, z }, 30.0f), 0.01);
+    CHECK (at (peakSweep, { 0, 0.5f, 1 }, 1414.2f) - at (peakSweep, { 0, 0.5f, 1 }, 30.0f) < 2.0    // narrow: all but gone an octave off
+           && at (peakSweep, { 0, 0.5f, 0 }, 1414.2f) - at (peakSweep, { 0, 0.5f, 0 }, 30.0f) > 6.0); // wide: still there
+    // Octave Bank: with Transform up, a peak on each octave from 125 Hz to 8 kHz, each above the points between;
+    // Morph leans the bank from its low bands to its high ones.
+    for (int k = 0; k < 6; ++k) // Morph halfway: every band as high as the next
+    {
+        const float hz = 125.0f * (float) (1 << k), between = hz * 1.41421f;
+        CHECK (at (octaveBank, { 0.5f, 0.5f, 1 }, hz) > at (octaveBank, { 0.5f, 0.5f, 1 }, between) + 4.0
+               && at (octaveBank, { 0.5f, 0.5f, 1 }, hz * 2.0f) > at (octaveBank, { 0.5f, 0.5f, 1 }, between) + 4.0);
+    }
+    CHECK (at (octaveBank, { 0, 0.5f, 1 }, 125.0f) > at (octaveBank, { 0, 0.5f, 1 }, 8000.0f) + 12.0
+           && at (octaveBank, { 1, 0.5f, 1 }, 8000.0f) > at (octaveBank, { 1, 0.5f, 1 }, 125.0f) + 12.0);
+    CHECK (at (octaveBank, { 0, 0.5f, 0 }, 125.0f) > at (octaveBank, { 0, 0.5f, 0 }, 8000.0f) + 8.0
+           && at (octaveBank, { 1, 0.5f, 0 }, 8000.0f) > at (octaveBank, { 1, 0.5f, 0 }, 125.0f) + 8.0);
+    // Speaker Box: a band between a high pass and a steep low pass, lower and wider as the box grows; its last band
+    // is a low pass everywhere, so the filter's distortion is smoothed by the box's own roll-off.
+    CHECK (cubeTable (speaker).tailLowpass && cubeTable (wall).tailLowpass && cubeTable (speaker).bands == 7 && cubeTable (peakSweep).bands == 1);
+    for (float z : { 0.0f, 1.0f })
+    {
+        CHECK (at (speaker, { 0, 0.5f, z }, 80.0f) < -20.0 && at (speaker, { 1, 0.5f, z }, 80.0f) > -3.0);   // the small one has no bass
+        CHECK (at (speaker, { 0, 0.5f, z }, 16000.0f) < -50.0 && at (speaker, { 1, 0.5f, z }, 16000.0f) < -50.0);
+        CHECK (at (speaker, { 1, 0.5f, z }, 450.0f) < at (speaker, { 0, 0.5f, z }, 450.0f) - 2.0);          // honk to scoop
+    }
+    CHECK (at (speaker, { 1, 0.5f, 1 }, 2800.0f) > at (speaker, { 1, 0.5f, 0 }, 2800.0f) + 1.5); // brighter with Transform
+
+    // Steep Wall's edges are its own at every Emphasis: each is three sections at one frequency, which Emphasis would
+    // sharpen together (27 dB of ringing at +100 %, at the edge parked at 10 Hz or at the top of the band as well).
+    // Every other cube takes Emphasis as it did.
+    for (int c = 0; c < cubeCount; ++c)
+        CHECK (cubeTable (c).fixedQ == (c == wall));
+    for (float e : { -1.0f, -0.5f, 0.25f, 0.5f, 1.0f })
+        for (float m : { 0.0f, 0.3f, 0.5f, 0.8f, 1.0f })
+            for (float z : { 0.0f, 0.5f, 1.0f })
+            {
+                Design plain, shaped;
+                design (cubeTable (wall), { m, 0.4f, z }, 0.0f, rate, plain);
+                design (cubeTable (wall), { m, 0.4f, z }, e, rate, shaped);
+                CHECK (std::memcmp (plain.band, shaped.band, sizeof (plain.band)) == 0 && std::memcmp (plain.k, shaped.k, sizeof (plain.k)) == 0
+                       && plain.wet == shaped.wet && plain.dryGain == shaped.dryGain);
+            }
+    for (float r : { 44100.0f, 48000.0f }) // so nowhere above the input at any Emphasis, the open middle included
+        for (float e : { -1.0f, 1.0f })
+            for (float m : { 0.0f, 0.5f, 1.0f })
+                for (int i = 0; i <= 60; ++i)
+                {
+                    Design d;
+                    design (cubeTable (wall), { m, 0.5f, 1.0f }, e, r, d);
+                    CHECK (responseDb (d, 10.0f * std::pow (0.45f * r / 10.0f, i / 60.0f), r) < 0.05f);
+                }
+    {
+        Design plain, shaped;
+        design (cubeTable (lowToHigh), { 0, 0.5f, 1 }, 0.0f, rate, plain);
+        design (cubeTable (lowToHigh), { 0, 0.5f, 1 }, 1.0f, rate, shaped);
+        CHECK (std::memcmp (plain.k, shaped.k, sizeof (plain.k)) != 0);
+    }
+
+    // Freq moves each over the range the README gives it.
+    NEAR (at (lowToHigh, { 0, 0, 0 }, 31.25f), -3.01, 0.05);
+    NEAR (at (lowToHigh, { 0, 1, 0 }, 16000.0f), -3.01, 0.05);
+    CHECK (at (bandStop, { 1, 0, 0 }, 62.5f) < -40.0 && at (bandStop, { 1, 1, 0 }, 8000.0f) < -40.0);
+    NEAR (at (peakSweep, { 0, 0, 1 }, 31.25f) - at (peakSweep, { 0, 0, 1 }, 2000.0f), 16.0, 0.2);
+    NEAR (at (peakSweep, { 0, 1, 1 }, 16000.0f) - at (peakSweep, { 0, 1, 1 }, 200.0f), 16.0, 0.2);
+    CHECK (at (octaveBank, { 0.5f, 0, 1 }, 62.5f) > at (octaveBank, { 0.5f, 0, 1 }, 88.4f) + 4.0     // an octave down: 62.5 Hz to 4 kHz
+           && at (octaveBank, { 0.5f, 1, 1 }, 16000.0f) > at (octaveBank, { 0.5f, 1, 1 }, 11314.0f) + 4.0); // an octave up: 250 Hz to 16 kHz
+    CHECK (at (speaker, { 1, 0, 0 }, 42.0f) > at (speaker, { 1, 1, 0 }, 42.0f) + 12.0); // the box scaled: its bass an octave and a half apart
+
+    // The ways of using them, as the README lists them, and where their knobs put the point.
+    {
+        struct Way { int slot; const char* name; int cube; int offset[3]; int gain[3]; int level; int dist; };
+        const Way ways[6] = { { 39, "Kill Lows", wall, { 50, 0, 0 }, { 5, 10, 10 }, 0, -30 },    { 40, "Kill Highs", wall, { -50, 0, 0 }, { 5, 10, 10 }, 0, -30 },
+                              { 41, "Dirty Sweep", lowToHigh, { 0, 0, 40 }, { 10, 10, 10 }, -2, 9 }, { 42, "Twin Notch", bandStop, { 0, 0, 100 }, { 10, 10, 10 }, 0, -30 },
+                              { 43, "Ring Bank", octaveBank, { 0, 0, 100 }, { 10, 10, 10 }, 2, -30 }, { 44, "Driven Box", speaker, { 0, 0, 0 }, { 10, 10, 10 }, -2, 12 } };
+        Store st;
+        for (const Way& w : ways)
+        {
+            CHECK (std::strcmp (st.name (w.slot), w.name) == 0 && st.cubeOf (w.slot) == w.cube);
+            for (int a = 0; a < 3; ++a)
+                CHECK (st.field (w.slot, fieldMorphOffset + a) == (float) w.offset[a] && st.field (w.slot, fieldMorphGain + a) == (float) w.gain[a]);
+            CHECK (st.field (w.slot, fieldGainLeft) == (float) w.level && st.field (w.slot, fieldGainRight) == (float) w.level);
+            CHECK (st.field (w.slot, fieldDistLeft) == (float) w.dist && st.field (w.slot, fieldDistRight) == (float) w.dist);
+            CHECK (st.field (w.slot, fieldTransformDist) == 0.0f);
+        }
+        // Kill Lows: the Morph knob alone runs from the open middle to the highs' end; Kill Highs from the lows' end
+        // to the middle. (Modulation or Spread that takes Morph past the knob's ends goes on into the other half.)
+        NEAR (axisPoint (0.0f, 0.5f, 0.5f), 0.5, 1e-6);
+        NEAR (axisPoint (1.0f, 0.5f, 0.5f), 1.0, 1e-6);
+        NEAR (axisPoint (0.0f, 0.5f, -0.5f), 0.0, 1e-6);
+        NEAR (axisPoint (1.0f, 0.5f, -0.5f), 0.5, 1e-6);
+        NEAR (axisPoint (0.3f, 1.0f, 1.0f), 0.8, 1e-6); // Twin Notch and Ring Bank at the default Transform: most of the way
+    }
+}
+
 int main()
 {
     testCubes();
@@ -1803,6 +1961,7 @@ int main()
     testDspImprovements();
     testPresets();
     testSp16Plot();
+    testLaterCubes();
     std::printf ("engine: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

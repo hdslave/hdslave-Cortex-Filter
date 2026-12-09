@@ -55,6 +55,7 @@ struct CubeTable
     bool sameQ[maxBands] {}, sameMix[maxBands] {}; // all eight corners match the preceding band
     bool bell[maxBands] {}; // some corner has a bell on the band
     bool tailLowpass = false; // last band is a pure low pass at every corner (distortion saturates before it)
+    bool fixedQ = false; // Emphasis leaves the bands' Qs as they are (cubes.h)
 };
 static_assert (alignof (CubeTable) == 32 && sizeof (CubeTable) % 32 == 0 && sizeof (float[8]) == 32, "a corner set a cache line");
 
@@ -89,6 +90,7 @@ inline const CubeTable* cubeTables()
                 t[c].gainDb[corner] = f.gainDb;
                 t[c].dry[corner] = f.dry;
             }
+            t[c].fixedQ = spec.fixedQ;
             for (int b = 1; b < t[c].bands; ++b)
             {
                 const auto& prev = t[c].band[b - 1];
@@ -250,7 +252,8 @@ template <bool neon, class Into = Design>
 inline void designAs (const CubeTable& c, const Position& p, float emphasis, const RateConstants& of, Into& d)
 {
     const Weights w = weightsOf (p);
-    const float qShift = emphasis * (emphasis < 0.0f ? emphasisWideOctaves : emphasisOctaves), piOverRate = of.piOverRate;
+    // Emphasis as octaves of Q; none for a cube whose Qs are fixed (every other cube's as it always was).
+    const float qShift = c.fixedQ ? 0.0f : emphasis * (emphasis < 0.0f ? emphasisWideOctaves : emphasisOctaves), piOverRate = of.piOverRate;
     const float lowest = 3.321928f, highest = of.highest; // log2 of 10 Hz and of 0.45 of the rate
     constexpr float leastLogQ = -3.321928f, mostLogQ = 6.321928f;     // log2 of minQ and maxQ
     static_assert (minQ == 0.1f && maxQ == 80.0f, "the log2 above are these");

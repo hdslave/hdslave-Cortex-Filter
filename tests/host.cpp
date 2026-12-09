@@ -345,7 +345,7 @@ void testParameters()
     CHECK (! a.params->text_to_value (a.plugin, a.id ("Filter"), "five", &v));
     char text[64];
     CHECK (a.params->value_to_text (a.plugin, a.id ("Filter"), 8.0, text, sizeof (text)) && std::string (text) == "F08 Bell Tower");
-    CHECK (a.params->value_to_text (a.plugin, a.id ("Filter"), 40.0, text, sizeof (text)) && std::string (text) == "F40 --empty--");
+    CHECK (a.params->value_to_text (a.plugin, a.id ("Filter"), 60.0, text, sizeof (text)) && std::string (text) == "F60 --empty--");
     CHECK (a.params->text_to_value (a.plugin, a.id ("Freq Gain"), "-1.5x", &v) && v == -15.0);
     CHECK (a.params->text_to_value (a.plugin, a.id ("Exit Fade"), "250 ms", &v) && std::fabs (cortex::fadeSeconds ((float) v) - 0.25f) < 1e-5f);
     CHECK (a.params->text_to_value (a.plugin, a.id ("LFO Sync"), "1/8T", &v) && v == 10.0);
@@ -645,6 +645,79 @@ void testState()
         Instance c;
         CHECK (c.state->load (c.plugin, &v1.in));
         CHECK (c.value ("Filter") == 10 && c.value ("Morph") == 0.25 && c.value ("Cube") == 10); // F10 Acid Twins
+        // Such a project saved no bank: it opens with the factory's, as it always did, which now has F33 to F44 in it.
+        char text[64];
+        CHECK (c.params->value_to_text (c.plugin, c.id ("Filter"), 33.0, text, sizeof (text)) && std::string (text) == "F33 Low To High");
+        CHECK (c.params->value_to_text (c.plugin, c.id ("Filter"), 45.0, text, sizeof (text)) && std::string (text) == "F45 --empty--");
+    }
+    // A project saved by 0.3.10, when the factory's filters ended at F32 (tests/state-0.3.10.bin: that release's own
+    // build, after Filter 33, Cube 10, Freq Offset 20, Left Dist 6, Filter 9, Sequence 2): F33 is the filter its
+    // owner made there and F34 on are empty, as saved, not what the factory now keeps in those places; and it saves
+    // again to the very bytes. A filter's number means what it meant in the project.
+    {
+        Memory old;
+        if (FILE* f = std::fopen ("tests/state-0.3.10.bin", "rb"))
+        {
+            uint8_t chunk[4096];
+            for (size_t n; (n = std::fread (chunk, 1, sizeof (chunk), f)) > 0;)
+                old.bytes.insert (old.bytes.end(), chunk, chunk + n);
+            std::fclose (f);
+        }
+        CHECK (old.bytes.size() == 5412);
+        Instance c;
+        CHECK (c.state->load (c.plugin, &old.in));
+        CHECK (c.value ("Filter") == 9 && c.value ("Sequence") == 2 && c.value ("Cube") == 9);
+        Memory again;
+        CHECK (c.state->save (c.plugin, &again.out) && again.bytes == old.bytes);
+        char text[64];
+        CHECK (c.params->value_to_text (c.plugin, c.id ("Filter"), 33.0, text, sizeof (text)) && std::string (text) == "F33 Acid Twins");
+        for (int slot = 34; slot <= cortex::slotCount; ++slot)
+        {
+            char empty[32];
+            std::snprintf (empty, sizeof (empty), "F%02d --empty--", slot);
+            CHECK (c.params->value_to_text (c.plugin, c.id ("Filter"), slot, text, sizeof (text)) && std::string (text) == empty);
+        }
+        c.setup ({ { "Filter", 33 } }, 0.01);
+        CHECK (c.value ("Cube") == 10 && c.value ("Freq Offset") == 20 && c.value ("Left Dist") == 6);
+        // Restore on the page (pushed twice) puts the factory's filter in a place: for F33 to F44 of such a project that
+        // is the later filter the factory now keeps there (before 0.4.0 it emptied the slot). It is how an older
+        // project takes the later filters in.
+        {
+            const auto* screen = static_cast<const melodee_screen_t*> (c.plugin->get_extension (c.plugin, MELODEE_SCREEN_CLAP));
+            auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, 0 }; return screen->input (c.plugin, &e); };
+            CHECK (in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_WHEEL, 16) && in (MELODEE_SCREEN_PUSH, 0) && in (MELODEE_SCREEN_PUSH, 0));
+            CHECK (c.value ("Cube") == 17 && c.value ("Freq Offset") == 0 && c.value ("Left Dist") == -30);
+            CHECK (c.params->value_to_text (c.plugin, c.id ("Filter"), 33.0, text, sizeof (text)) && std::string (text) == "F33 Low To High");
+            CHECK (c.params->value_to_text (c.plugin, c.id ("Filter"), 34.0, text, sizeof (text)) && std::string (text) == "F34 --empty--");
+        }
+        // A plug-in opened fresh has the factory's filters there, and the six later cubes among the edit filter's.
+        Instance fresh;
+        CHECK (fresh.params->value_to_text (fresh.plugin, fresh.id ("Filter"), 33.0, text, sizeof (text)) && std::string (text) == "F33 Low To High");
+        CHECK (fresh.params->value_to_text (fresh.plugin, fresh.id ("Filter"), 44.0, text, sizeof (text)) && std::string (text) == "F44 Driven Box");
+        CHECK (fresh.params->value_to_text (fresh.plugin, fresh.id ("Filter"), 45.0, text, sizeof (text)) && std::string (text) == "F45 --empty--");
+        double v = 0.0;
+        CHECK (fresh.params->text_to_value (fresh.plugin, fresh.id ("Cube"), "Speaker Box", &v) && v == 22.0);
+        clap_param_info info {};
+        for (uint32_t i = 0; i < fresh.params->count (fresh.plugin); ++i)
+            if (fresh.params->get_info (fresh.plugin, i, &info) && info.id == fresh.id ("Cube"))
+                break;
+        CHECK (info.id == fresh.id ("Cube") && info.min_value == 0.0 && info.max_value == (double) cortex::cubeCount);
+        // And a state of this version, the later cubes in filters of its own (the first, one from the middle and the
+        // last of them), comes back whole and saves again to the same bytes.
+        Memory now;
+        fresh.setup ({ { "Filter", 60 }, { "Cube", 22 }, { "Morph Gain", 5 }, { "Filter", 61 }, { "Cube", 17 }, { "Filter", 62 }, { "Cube", 20 },
+                       { "Filter", 39 } }, 0.01);
+        CHECK (fresh.state->save (fresh.plugin, &now.out));
+        Instance back;
+        CHECK (back.state->load (back.plugin, &now.in));
+        CHECK (back.value ("Filter") == 39 && back.value ("Cube") == 19 && back.value ("Morph Gain") == 5 && back.value ("Morph Offset") == 50);
+        Memory nowAgain;
+        CHECK (back.state->save (back.plugin, &nowAgain.out) && nowAgain.bytes == now.bytes);
+        CHECK (back.params->value_to_text (back.plugin, back.id ("Filter"), 60.0, text, sizeof (text)) && std::string (text) == "F60 Speaker Box");
+        CHECK (back.params->value_to_text (back.plugin, back.id ("Filter"), 61.0, text, sizeof (text)) && std::string (text) == "F61 Low To High");
+        CHECK (back.params->value_to_text (back.plugin, back.id ("Filter"), 62.0, text, sizeof (text)) && std::string (text) == "F62 Peak Sweep");
+        back.setup ({ { "Filter", 60 } }, 0.01);
+        CHECK (back.value ("Cube") == 22 && back.value ("Morph Gain") == 5);
     }
     // The bank and the sequences go with the state: an edited filter, a copied one, a sequence programmed; a state
     // cut off inside them is refused and changes nothing.
@@ -652,15 +725,15 @@ void testState()
         Memory bank;
         {
             Instance a;
-            a.setup ({ { "Filter", 40 }, { "Cube", 13 }, { "Freq Offset", 25 }, { "Right Dist", 12 }, { "Filter", 9 }, { "Sequence", 12 } }, 0.01);
+            a.setup ({ { "Filter", 60 }, { "Cube", 13 }, { "Freq Offset", 25 }, { "Right Dist", 12 }, { "Filter", 9 }, { "Sequence", 12 } }, 0.01);
             const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
             auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, false }; return screen->input (a.plugin, &e); };
             // SEQ (two groups on), Sequence 12 empty: Add Step twice (the filter Filter picks, F09), then the first
-            // step made a Halt: its choices are the 33 filters in use (F01-F32, F40), then Pause, Halt.
+            // step made a Halt: its choices are the filters in use (the factory's and F60), then Pause, Halt.
             CHECK (in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_STEP, 1));
             CHECK (in (MELODEE_SCREEN_PUSH, 0) && in (MELODEE_SCREEN_PUSH, 0));
             CHECK (in (MELODEE_SCREEN_WHEEL, -5) && in (MELODEE_SCREEN_PUSH, 0)); // editing step 1, on F09 (choice 8)
-            CHECK (in (MELODEE_SCREEN_WHEEL, 33 + 1 - 8) && in (MELODEE_SCREEN_PUSH, 0));
+            CHECK (in (MELODEE_SCREEN_WHEEL, cortex::factoryFilterCount + 1 + 1 - 8) && in (MELODEE_SCREEN_PUSH, 0));
             CHECK (a.state->save (a.plugin, &bank.out));
         }
         // Sequence 12 as saved: two steps, Halt then F09.
@@ -675,16 +748,16 @@ void testState()
         CHECK (b.state->load (b.plugin, &bank.in));
         Memory again;
         CHECK (b.state->save (b.plugin, &again.out) && again.bytes == bank.bytes); // all of it, back as it was
-        b.setup ({ { "Filter", 40 } }, 0.01);
+        b.setup ({ { "Filter", 60 } }, 0.01);
         CHECK (b.value ("Cube") == 13 && b.value ("Freq Offset") == 25 && b.value ("Right Dist") == 12);
         char text[64];
-        CHECK (b.params->value_to_text (b.plugin, b.id ("Filter"), 40.0, text, sizeof (text)) && std::string (text) == "F40 Metal Plate");
+        CHECK (b.params->value_to_text (b.plugin, b.id ("Filter"), 60.0, text, sizeof (text)) && std::string (text) == "F60 Metal Plate");
         Memory cut;
         cut.bytes.assign (bank.bytes.begin(), bank.bytes.end() - 40);
         Instance c;
-        c.setup ({ { "Filter", 40 } }, 0.01);
+        c.setup ({ { "Filter", 60 } }, 0.01);
         CHECK (! c.state->load (c.plugin, &cut.in));
-        CHECK (c.value ("Cube") == 0 && c.params->value_to_text (c.plugin, c.id ("Filter"), 40.0, text, sizeof (text)) && std::string (text) == "F40 --empty--");
+        CHECK (c.value ("Cube") == 0 && c.params->value_to_text (c.plugin, c.id ("Filter"), 60.0, text, sizeof (text)) && std::string (text) == "F60 --empty--");
     }
 
     // A state loaded into a running plug-in (as Melodee opens a project: activate, then load) sounds at once as it was
@@ -806,11 +879,16 @@ void testResponse()
         { 8, { 0.9f, 0.5f, 0.6f }, 0.0f, 48000.0 }, { 9, { 0.3f, 0.45f, 0.9f }, 0.2f, 48000.0 }, { 10, { 0.5f, 0.5f, 0.5f }, 0.0f, 96000.0 },
         { 11, { 0.35f, 0.6f, 0.4f }, 0.0f, 48000.0 }, { 12, { 0.5f, 0.6f, 0.3f }, 0.0f, 48000.0 }, { 13, { 0.7f, 0.5f, 0.5f }, 0.0f, 48000.0 },
         { 14, { 0.4f, 0.5f, 0.8f }, 0.0f, 48000.0 }, { 15, { 0.5f, 0.6f, 0.4f }, 0.0f, 48000.0 },
+        // The six later cubes, each through the factory's filter that is it as it is. Steep Wall with Emphasis up as
+        // well: Emphasis leaves that cube alone, in the sound as on the screen.
+        { 16, { 0.3f, 0.55f, 0.6f }, 0.4f, 48000.0 }, { 17, { 0.4f, 0.5f, 0.5f }, 0.0f, 44100.0 }, { 18, { 0.2f, 0.5f, 0.7f }, 0.6f, 48000.0 },
+        { 18, { 0.9f, 0.4f, 1.0f }, 0.0f, 96000.0 }, { 19, { 0.1f, 0.6f, 0.8f }, 0.0f, 48000.0 }, { 20, { 0.5f, 0.5f, 1.0f }, 0.0f, 48000.0 },
+        { 21, { 0.7f, 0.5f, 0.6f }, -0.4f, 44100.0 },
     };
     for (const Case& c : cases)
     {
         Instance a (c.rate);
-        const auto h = impulseResponse (a, { { "Filter", c.cube + 1 }, { "Morph", c.p.x }, { "Freq", c.p.y }, { "Transform", c.p.z }, { "Emphasis", c.emphasis },
+        const auto h = impulseResponse (a, { { "Filter", cortex::plainFilterOf (c.cube) }, { "Morph", c.p.x }, { "Freq", c.p.y }, { "Transform", c.p.z }, { "Emphasis", c.emphasis },
                                              { "Glide", 0.0 } },
                                         (size_t) (c.rate * 5.5));
         cortex::Design d;
@@ -1487,7 +1565,7 @@ void demos (const std::string& folder)
     for (int c = 0; c < cortex::cubeCount; ++c)
     {
         Instance a;
-        a.setup ({ { "Filter", c + 1 }, { "Morph", 0.0 }, { "Freq", 0.1 }, { "Transform", 0.3 }, { "Glide", 1.0 } }, 0.05);
+        a.setup ({ { "Filter", cortex::plainFilterOf (c) }, { "Morph", 0.0 }, { "Freq", 0.1 }, { "Transform", 0.3 }, { "Glide", 1.0 } }, 0.05);
         a.played = 0;
         const Stereo x2 = loop (48000.0, 2.0);
         const Stereo o = a.run (x2, 128, { { 0, a.id ("Freq"), 0.9 }, { 0, a.id ("Morph"), 1.0 } });

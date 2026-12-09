@@ -19,7 +19,7 @@
 #include <strings.h>
 
 #ifndef CORTEX_VERSION
-#define CORTEX_VERSION "0.3.10"
+#define CORTEX_VERSION "0.4.0"
 #endif
 
 namespace cortex

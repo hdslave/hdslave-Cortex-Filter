@@ -23,7 +23,7 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
 
 - **Fixed for saved projects.** Parameter ids, preset keys and choice orders never change once released, because saved projects and presets refer to them.
   - Add new ones at the end.
-  - Ranges stay as they are too: the host stores bindings normalized to the range.
+  - Ranges stay as they are too: the host stores bindings normalized to the range. The one knowing exception is the edit filter's Cube, which grows when a cube is added ("A new cube" below, and the README's Cubes section).
 - **The sound is held to the bit** by `tests/fingerprint.txt`.
   - A refactor or speed-up must leave every hash unchanged. With `-ffp-contract=fast`, even reshaping a loop can change the last bit, so check after every edit.
   - Only a change meant to change the sound runs `make fingerprint-update`, and its commit says which hashes moved and why.
@@ -41,6 +41,8 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
 
 - **It is an effect.** hdslaveOS sends effects no MIDI, so the sequencer runs from the song grid, an envelope trigger and gate parameters.
 - **Append only:** cube numbers, bank slots and parameter ids. Id 0 (Cube) is retired, and states saved by 0.1 map it onto Filter.
+- **A new cube** goes at the end of `cubeSpecs` and `cubeNames`, and gets a factory filter that is it as it is, in the next factory slot (`plainFilterOf`: a `static_assert` holds that every cube has one, `testLaterCubes` which slot it is): F01 – F16 are the first sixteen, so 0.4.0's six are F33 – F38, after the first sixteen's variations. It grows the edit filter's Cube range, which a host that scales values to the range reads differently (the README says so: keep saying it). Set its corner gains with `tools/levels.sh` and `tools/balance.sh`, give it a case in `testLaterCubes` that reads its purpose off its response and its Freq range, a case in `testResponse` (`tests/host.cpp`) that holds its sound to that response, and add its filters' fingerprint scenarios after every scenario there is, on both devices. Sections that share a frequency (a steep edge) multiply under Emphasis: such a cube sets `fixedQ`, as Steep Wall does, and Emphasis then leaves it alone.
+- **The factory's bank may grow, a saved bank never changes.** A state from 0.2.0 on carries its whole bank, so a project keeps the slots it was saved with, whatever the factory puts there later (`tests/state-0.3.10.bin`, saved by that release's build, must load with F33 on as it left them and save back to the same bytes). A 0.1.0 state has no bank and opens with the factory's. Restore on the page puts the factory's filter in a place, so in an older project it brings a later factory filter in. Tests that need a spare filter use F60 on, clear of the factory's.
 - **The response curve is exact.** `responseDb` in `src/morph.h` is exact for the filter, and `tests/host.cpp` holds the measured response to it, so the page draws what is heard.
 - `tests/engine.cpp` holds the engine-level checks. `tools/levels.sh`, `balance.sh` and `artifacts.sh` measure levels, preset balance and control-rate artifacts.
 - Glides and gain smoothers snap once a step no longer moves the float. After a state load, the next block settles them.

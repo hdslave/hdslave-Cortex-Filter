@@ -81,7 +81,7 @@ void testEngine()
     const Stereo music = loop (44100.0, 3.0);
     const size_t frames = music.l.size();
     long scenarios = 0, differing = 0;
-    for (uint32_t seed = 1; seed <= 60; ++seed)
+    for (uint32_t seed = 1; seed <= 120; ++seed) // the second sixty among the factory's filters from F33 (the later cubes)
     {
         std::mt19937 random (seed);
         std::uniform_real_distribution<float> unit (0.0f, 1.0f);
@@ -94,7 +94,8 @@ void testEngine()
                                  { drive, 0, 24, false }, { mix, 0, 1, false }, { output, -24, 12, false }, { spread, 0, 1, false }, { lfoSync, 0, 13, true },
                                  { lfoRate, 0, 1, false }, { lfoShape, 0, 6, true }, { lfoPhase, 0, 1, false }, { lfoMorph, -1, 1, false }, { lfoFreq, -1, 1, false },
                                  { lfoTransform, -1, 1, false }, { envGain, 0, 24, false }, { envAttack, 0, 1, false }, { envRelease, 0, 1, false },
-                                 { envMorph, -1, 1, false }, { envFreq, -1, 1, false }, { envTransform, -1, 1, false }, { filter, 1, 32, true },
+                                 { envMorph, -1, 1, false }, { envFreq, -1, 1, false }, { envTransform, -1, 1, false },
+                                 { filter, seed > 60 ? 33.0f : 1.0f, seed > 60 ? (float) factoryFilterCount : 32.0f, true },
                                  { sequence, 0, 8, true }, { incClock, 0, 12, true } };
         const auto any = [&] (const Range& r) {
             const float v = r.lo + (r.hi - r.lo) * unit (random);
@@ -106,7 +107,7 @@ void testEngine()
                 both (r.id, any (r));
         if (seed % 3 == 0) // the filter's own distortion, as the edit filter's fields would set it
         {
-            const int slot = 1 + (int) (random() % 32);
+            const int slot = seed > 60 ? 33 + (int) (random() % (uint32_t) (factoryFilterCount - 32)) : 1 + (int) (random() % 32);
             for (Engine* e : { &narrow, &neon })
             {
                 e->bank().setField (slot, fieldDistLeft, 12.0f), e->bank().setField (slot, fieldDistRight, -6.0f);

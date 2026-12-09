@@ -57,12 +57,13 @@ inline bool isFadeStep (int code) { return code >= stepFade && code < stepFade +
 
 // --- The factory's filters and sequences ------------------------------------------------------------------------
 
-// One factory filter: F01..F16 one for each cube, as it is; F17..F32 ways of using them. Offsets in %, gains in tenths
-// (10 = 1.0x), fades in seconds, levels in dB.
+// One factory filter: F01..F16 one for each of the first sixteen cubes, as it is; F17..F32 ways of using them;
+// F33..F38 the six later cubes as they are, F39..F44 ways of using those. Offsets in %, gains in tenths (10 = 1.0x),
+// fades in seconds, levels in dB.
 struct FactoryFilter
 {
     const char* name; // nullptr: named after its cube
-    int cube;         // 0 Null, 1..16 cubes.h's
+    int cube;         // 0 Null, 1.. cubes.h's, in its order
     int offset[3];    // Morph, Freq, Transform
     int gain[3];
     float enter, exit;
@@ -94,9 +95,34 @@ inline constexpr FactoryFilter factoryFilters[] = {
     { "High Metal", 13, { 0, 40, 0 }, { 10, 10, 10 }, 0.003f, 0.003f, 0, 0, -30, -30, 0 },
     { "Split Swirl", 12, { 0, 0, 0 }, { 10, 10, 10 }, 0.003f, 0.003f, 0, -2, -30, 6, 0 },
     { "Bypass", 0, { 0, 0, 0 }, { 10, 10, 10 }, 0.003f, 0.003f, 0, 0, -30, -30, 0 },
+    // 33-38: the cubes added after the first sixteen (a filter's number never moves, so they start here).
+    plain (17), plain (18), plain (19), plain (20), plain (21), plain (22),
+    // 39-44. The two Kills are Steep Wall's halves, each over the whole of the Morph knob.
+    { "Kill Lows", 19, { 50, 0, 0 }, { 5, 10, 10 }, 0.003f, 0.003f, 0, 0, -30, -30, 0 },
+    { "Kill Highs", 19, { -50, 0, 0 }, { 5, 10, 10 }, 0.003f, 0.003f, 0, 0, -30, -30, 0 },
+    { "Dirty Sweep", 17, { 0, 0, 40 }, { 10, 10, 10 }, 0.003f, 0.003f, -2, -2, 9, 9, 0 },
+    { "Twin Notch", 18, { 0, 0, 100 }, { 10, 10, 10 }, 0.003f, 0.003f, 0, 0, -30, -30, 0 },
+    { "Ring Bank", 21, { 0, 0, 100 }, { 10, 10, 10 }, 0.003f, 0.003f, 2, 2, -30, -30, 0 },
+    { "Driven Box", 22, { 0, 0, 0 }, { 10, 10, 10 }, 0.003f, 0.003f, -2, -2, 12, 12, 0 },
 };
 constexpr int factoryFilterCount = (int) (sizeof (factoryFilters) / sizeof (factoryFilters[0]));
 static_assert (factoryFilterCount <= slotCount, "the factory's filters fit the bank");
+// The factory's filter that is cube `cube` (cubes.h's place for it, from 0) as it is; 0 if there is none.
+constexpr int plainFilterOf (int cube)
+{
+    for (int s = 0; s < factoryFilterCount; ++s)
+        if (factoryFilters[s].name == nullptr && factoryFilters[s].cube == cube + 1)
+            return s + 1;
+    return 0;
+}
+constexpr bool everyCubeHasItsFilter()
+{
+    for (int c = 0; c < cubeCount; ++c)
+        if (plainFilterOf (c) == 0)
+            return false;
+    return true;
+}
+static_assert (everyCubeHasItsFilter() && plainFilterOf (0) == 1 && plainFilterOf (15) == 16, "a cube as it is, for each");
 
 // The factory's sequences, Sequence's choices 1..8: four that sort the filters by what they do (to pick from with the
 // wheel), four to play.

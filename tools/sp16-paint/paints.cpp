@@ -322,6 +322,22 @@ int main (int argc, char** argv)
                 audio (40), tick(), draw ("shot", false);
             png (std::string ("shot-seq-") + key);
         }
+        // The factory's filters from F33 (the cubes after the first sixteen as they are, then the ways of using
+        // them), each on the Cube page with the loop playing through it. After every picture above, so those keep
+        // their place in the list of hashes.
+        preset ("init");
+        tab (0);
+        const clap_id filterId = a.instance.id ("Filter"), morphId = a.instance.id ("Morph");
+        for (int f = 33; f <= 44; ++f)
+        {
+            pending.push_back ({ 0, filterId, (double) f });
+            pending.push_back ({ 0, morphId, 0.3 });
+            for (int i = 0; i < 40; ++i)
+                audio (40), tick(), draw ("shot", false);
+            char n[64];
+            std::snprintf (n, sizeof n, "shot-cube-f%02d", f);
+            png (n);
+        }
     }
     for (auto& s : sides)
         s->screen->on_close (s->instance.plugin);

@@ -150,6 +150,32 @@ the control step reads it): across `tools/bench.sh`'s eight cases its block then
 0.3.10's block is 1,900 (typical) to 16,075 (distorted) instructions shorter in those eight cases (worst 129,041
 against 137,445, typical 54,841 against 56,741, standing still 38,993 against 41,747).
 
+**Version 0.4.0** adds six cubes to the sixteen, for kinds of filter the bank had none of: a low pass to a high pass
+through a notch (Low To High), a band cut out (Band Stop), steep edges that keep only the lows or only the highs and
+are open in between (Steep Wall), one band of an equaliser (Peak Sweep), bands an octave apart (Octave Bank) and a
+loudspeaker in its box (Speaker Box). The factory's bank has them as they are in F33 – F38 and six ways of using them
+in F39 – F44 ([Cubes](#cubes), [Factory filters](#factory-filters)); F45 – F64 stay empty for your own, and Copy on
+the page now starts there in a fresh bank. Nothing that was there moves: the first sixteen cubes, F01 – F32, the
+sequences and the presets sound as they did (each of the 129 fingerprint hashes holds on the MPC and on the SP-16;
+38 new ones cover the new filters). A project saved by 0.2.0 or later carries its bank and keeps it, F33 – F44 empty
+or its own (the host test loads a state saved by 0.3.10's release build, finds them as saved and saves it again to the
+same bytes); a 0.1.0 project saved no bank and opens with the factory's, as it always did, so it finds the new filters
+there. What changes for a project that was there before:
+
+- the edit filter's Cube has a range of 22 where it had 16, so a knob bound to it or motion recorded on it, in a host
+  that keeps those scaled to the range, lands on other cubes ([Cubes](#cubes));
+- **Restore** on F33 – F44 now puts the factory's new filter there, where it emptied the slot ([Filters](#filters));
+- a project saved by 0.4.0 that uses the new cubes, opened in an earlier version, plays Chord Bank in their place, and
+  keeps that if it is saved there.
+
+The new cubes cost what the cubes there were cost: Peak Sweep is one band, Low To High and Band Stop two, Steep Wall
+six, Octave Bank and Speaker Box seven, as the costliest of the first sixteen. For what was there, a block of
+`tools/bench.sh`'s eight cases takes 2 to 64 instructions more than 0.3.10's on the MPC (worst 129,105 against
+129,041), and on the SP-16 a callback of the 25 scenes takes from 3 fewer to 54 more than 0.3.10's object (the
+costliest scene 103,799 against 103,793; `tools/sp16-audio.sh`, the same sound in all 25). The new cubes' levels are set by
+measurement against the others (`tools/levels.sh`, `tools/balance.sh`); nobody has listened to them yet, and 0.4.0
+has not been run on the MPC or the SP-16.
+
 ## Donate
 
 If you'd like to support the work on these plug-ins, you can donate at [ko-fi.com/hdslave](https://ko-fi.com/hdslave).
@@ -235,15 +261,17 @@ saved state (a project opening) lands at once, so it starts sounding as it was s
 ## Filters
 
 A filter is a cube and the settings the module keeps with it. The bank holds 64 (F01 – F64): F01 – F16 are the
-sixteen cubes as they are, F17 – F32 the factory's ways of using them (below), F33 – F64 empty for your own. An empty
-filter is heard as Null. The **Edit Filter** controls show and change the filter **Filter** picks; choosing another
+first sixteen cubes as they are and F17 – F32 the factory's ways of using them; F33 – F38 are the six cubes added in
+0.4.0 as they are and F39 – F44 ways of using those (all below); F45 – F64 are empty for your own. An empty
+filter is heard as Null. A project keeps the bank it was saved with, so one saved before 0.4.0 still has F33 – F44 as
+it left them, empty or its own (a 0.1.0 project saved none, and opens with the factory's). The **Edit Filter** controls show and change the filter **Filter** picks; choosing another
 filter shows its settings. The bank, and every change to it, is saved with the project. Mind that in a desktop host:
 the Edit Filter controls are ordinary automatable parameters, so automating one permanently rewrites that filter in
 the bank (as turning the module's own controls would), and the rewritten filter is what the project saves.
 
 | Control | Range | What it does |
 |---|---|---|
-| Cube | Null, the 16 cubes | Null passes the sound untouched (its level still applies) |
+| Cube | Null, the 22 cubes | Null passes the sound untouched (its level still applies) |
 | Morph / Freq / Transform Offset | ±100 % | Where the knobs' middle (and no modulation) puts the point: +100 % is the axis's end. With an offset the knobs alone no longer reach the whole axis |
 | Morph / Freq / Transform Gain | −9.9x – +9.9x | How far the knobs and their modulation reach, around the middle: 2.0x crosses the axis in half the knob's travel, a negative gain turns it round |
 | Enter Fade, Exit Fade | 1 ms – 4 s | How long the filter takes to come in, and to go, when the filter changes; a change takes the old filter's Exit plus the new one's Enter |
@@ -252,7 +280,8 @@ the bank (as turning the module's own controls would), and the rewritten filter 
 | Xform > Dist | Off, On | On: the Transform knob, its modulation and Transform Gain (read as Dist Gain) drive the distortion, 10 dB for every 10 % of Transform from its middle, on top of Left and Right Dist; Transform sits where its offset puts it |
 
 On the page, **Copy** puts the filter into the next empty slot (which Filter then picks) and **Restore** (pushed twice)
-puts back the factory's filter, or empties one of yours.
+puts back the factory's filter for that place, or empties one of yours from F45 on. In a project from before 0.4.0
+that is also how F33 – F44 take the new filters in: Restore there puts the factory's, whatever the slot held.
 
 ## The sequencer
 
@@ -295,6 +324,8 @@ Factory sequences (S01 – S08; S09 – S16 are empty for your own; **Restore** 
 Morph is X, Freq is Y, Transform is Z. Cubes keep their numbers forever (a filter stores its cube's number); new ones
 go at the end. A host that keeps values scaled to a parameter's range (Melodee's knob bindings and recorded motion)
 would read a recorded edit filter Cube differently once the list grows, so adding cubes is a change to make knowingly.
+0.4.0 made it: the list went from 16 to 22, so a knob bound to the edit filter's Cube, or motion recorded on it, in
+such a host now lands on other cubes than it did. Nothing else moved: a filter's own cube is kept as a number.
 Filter's range (F01 – F64) and Sequence's (Off and 16) are fixed for the same reason. A project saved by 0.1.0 opens
 with its Cube as the factory's filter for that cube, sounding as it did.
 
@@ -316,16 +347,34 @@ with its Cube as the factory's filter for that cube, sounding as it did.
 | 14 | Tilt Air | a tone control: dark to bright | shifts it | scoops the mids |
 | 15 | Sub Thump | a sub boom to a punchy mid-bass with the boxiness cut | shifts it | resonates |
 | 16 | Chord Bank | resonators on a major chord to a minor one | the root, 55 – 440 Hz | rings longer |
+| 17 | Low To High | low pass to high pass; halfway the two make a notch at the cutoff, 6 dB down | cutoff, 31 Hz – 16 kHz | adds a resonant peak at the cutoff (either side of the notch, halfway along Morph) |
+| 18 | Band Stop | a wide band cut out to one narrow notch | moves the cut, 62 Hz – 8 kHz | splits it into two notches two octaves apart |
+| 19 | Steep Wall | only the lows, to everything (the middle is open), to only the highs | the crossover, 100 Hz – 6.4 kHz | 24 dB an octave towards 36 at the end (between, a 24 dB edge with a deepening step after it) |
+| 20 | Peak Sweep | one band of an equaliser: a 12 dB boost to the same cut, flat halfway | its place, 31 Hz – 16 kHz | wide to narrow (and 16 dB) |
+| 21 | Octave Bank | seven bands an octave apart, leaning from the low ones to the high ones | shifts the bank an octave either way | broad bands to ringing ones |
+| 22 | Speaker Box | a small speaker to a large cabinet | scales the box | dull and far to bright and close, with the cone's break-up dip |
+
+Low To High is a multimode filter's sweep, on one band: between its ends the response leans from one side to the other
+with a notch moving through it, and its level dips by 6 dB at the middle, as such a sweep's does. Steep Wall is the
+other way to go from lows to highs: two steep edges that Morph slides together, each parked at the end of the band
+(10 Hz, or 0.45 of the rate) while the other works. The middle of Morph passes the band whole (3 dB down at 20 Hz;
+with Transform between its ends up to 1 dB down at 40 Hz) and the ends cut a side of the crossover right out. Its
+edges are Butterworth, nowhere above the input, and Emphasis leaves them so: each is three sections at one frequency,
+which Emphasis would sharpen together into tens of dB of ringing, at the parked edge too. Steep Wall is the one cube
+Emphasis does nothing to.
 
 The cubes' levels are set so moving through one keeps its loudness: the resonating cubes' corners lose about 4 dB
 on pink noise, and no point of any cube peaks above +18 dB anywhere up to 0.45 of the rate (`tools/levels.sh` prints
 each corner's level and peak; the engine tests hold these at 44.1 and 48 kHz). A band that Freq pushes past 0.45 of
-the rate stays there, its peak fading flat over the next half octave, so peaks never pile up at the top. Emphasis at −100 % stays within about 3.5 dB of the cube's level at 0; at +100 % the
+the rate stays there, its peak fading flat over the next half octave, so peaks never pile up at the top. Emphasis at −100 % stays within about 3.5 dB of the cube's level at 0 (4.5 dB on Speaker Box, whose edges soften; Steep Wall takes no Emphasis); at +100 % the
 resonant low and high pass cubes get louder, as resonance does (up to about 7 dB on Acid Twins).
 
 ## Factory filters
 
-F01 – F16 are the cubes 1 – 16 as they are. The rest, each within about 1.5 dB of its cube's loudness:
+F01 – F16 are the cubes 1 – 16 as they are, and F33 – F38 the cubes 17 – 22. The rest, each within about 1.5 dB of
+its cube's loudness on the test loop (Kill Lows aside, which takes the loop's bass away). The two Kills are a half of
+Steep Wall each with the Morph knob alone: an LFO, the envelope or Spread that carries Morph past the knob's ends
+goes on into the other half, as a filter's Gain lets any modulation do.
 
 | # | Filter | What it is |
 |---|---|---|
@@ -345,6 +394,12 @@ F01 – F16 are the cubes 1 – 16 as they are. The rest, each within about 1.5 
 | 30 | High Metal | Metal Plate, Freq +40 % |
 | 31 | Split Swirl | Swirl, clean on the left, +6 dB of distortion on the right |
 | 32 | Bypass | Null |
+| 39 | Kill Lows | Steep Wall's high side over the whole Morph knob: open at 0, only the highs at 100 % |
+| 40 | Kill Highs | Steep Wall's low side over the whole Morph knob: only the lows at 0, open at 100 % |
+| 41 | Dirty Sweep | Low To High, Transform +40 %, +9 dB of distortion |
+| 42 | Twin Notch | Band Stop with its two notches apart |
+| 43 | Ring Bank | Octave Bank with its bands ringing |
+| 44 | Driven Box | Speaker Box, +12 dB of distortion |
 
 ## Presets
 
@@ -610,10 +665,11 @@ tools/artifacts.sh  # what the 8-frame control steps add to a tone under a movin
   for the sound to run, MORPH view catching up by itself while the sound sleeps). It writes the presets through a test loop to
   `build/demo-*.wav` (`demo-dry.wav` is the loop itself, `demo-every-cube.wav` sweeps each cube in turn) and the page
   to `build/screen-*.png`.
-- `tests/fingerprint.cpp` renders 128 fixed scenarios (each preset, each cube at three points, random settings changed
-  as it plays, other rates, other block sizes, the song stopping and jumping under a synced LFO; from 0.2.0 the
-  factory's filters F17 – F32 at three points, a sequence under the stopping and jumping song, gates and the envelope
-  moving a sequence, the edit filter changed as it plays) and hashes every
+- `tests/fingerprint.cpp` renders 167 fixed scenarios (each preset, each of the first sixteen cubes at three points,
+  random settings changed as it plays, other rates, other block sizes, the song stopping and jumping under a synced
+  LFO; from 0.2.0 the factory's filters F17 – F32 at three points, a sequence under the stopping and jumping song,
+  gates and the envelope moving a sequence, the edit filter changed as it plays; from 0.4.0 the factory's filters
+  F33 – F44 at three points, and two of them with distortion, Emphasis and the LFO moving as they play) and hashes every
   output sample against `tests/fingerprint.txt`: work meant to keep the sound, such as a speed-up, must leave every
   hash as it is. The other block sizes must also hash as 128 frames do, whatever the file says. A change meant to change the sound updates them with `make fingerprint-update` (inside the build
   image).

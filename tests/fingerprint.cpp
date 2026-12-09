@@ -7,7 +7,7 @@
 // other block sizes (which must hash the same as 128), the song stopped and jumping under a synced LFO; from 0.2.0 the
 // factory's other filters, the sequencer (its clocks, gates and envelope, under a stopping and jumping song) and the
 // edit filter's settings changed as it plays; from 0.3.1, blocks flooded with more events than there are
-// parameters. Hashes hold
+// parameters; from 0.4.0, the factory's filters F33 to F44 (the six later cubes and the ways of using them). Hashes hold
 // for this toolchain and these flags (Melodee's build image, -O3 -mcpu=cortex-a55 -ffp-contract=fast). The SP-16's
 // object has hashes of its own, in tests/fingerprint-sp16.txt (`make sp16-fingerprint`): its processor has no fused
 // multiply-add. CORTEX_FP_MODE sets the thread's floating-point mode for a run on it (tests/fpmode.h).
@@ -319,6 +319,30 @@ std::vector<Scenario> scenarios()
                 const double v = range.first + (range.second - range.first) * ((k * 37 + 11) % 100) / 100.0;
                 s.changes.push_back ({ base + (uint64_t) (k * 2), name, v });
             }
+        list.push_back (s);
+    }
+    // The factory's filters from F33: the six cubes after the first sixteen as they are, and the ways of using them,
+    // at the same three points. Added after everything above, whose hashes they leave as they were.
+    for (int f = 33; f <= 44; ++f)
+        for (int k = 0; k < 3; ++k)
+        {
+            Scenario s;
+            s.name = "filter-" + std::to_string (f) + "-" + std::to_string (k);
+            s.values = { { "Filter", f }, { "Morph", points[k][0] }, { "Freq", points[k][1] }, { "Transform", points[k][2] } };
+            s.seconds = 1.5;
+            s.signal = k == 1 ? 1 : 0;
+            list.push_back (s);
+        }
+    // Two of the later cubes with what the points above leave out: the filter's own distortion, Emphasis turned as it
+    // plays (Steep Wall keeps its edges through it) and the LFO moving the point.
+    for (int f : { 35, 36 })
+    {
+        Scenario s;
+        s.name = "filter-" + std::to_string (f) + "-driven";
+        s.seconds = 3.0;
+        s.values = { { "Filter", f }, { "Morph", 0.3 }, { "LFO > Morph", 0.6 }, { "LFO > Freq", -0.4 }, { "LFO Rate", 0.7 }, { "Spread", 0.5 } };
+        s.changes = { { 12000, "Left Dist", 20 }, { 12000, "Right Dist", 9 }, { 40000, "Emphasis", 0.8 }, { 70000, "Xform > Dist", 1 },
+                      { 90000, "Transform", 0.85 }, { 110000, "Emphasis", -0.7 }, { 125000, "Left Dist", -30 } };
         list.push_back (s);
     }
     return list;
