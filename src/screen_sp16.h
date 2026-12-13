@@ -10,7 +10,7 @@
 namespace cortex::sp16
 {
 using Ink = hdui::Ink;
-constexpr Ink bg = 0xff090e1b, face = 0xff0c1120, tile = 0xff141e33, selected = 0xff25304b;
+constexpr Ink bg = 0xff060a13, face = 0xff080c16, tile = 0xff141e33, selected = 0xff25304b;
 constexpr Ink border = 0xff354363, grid = 0xff243050, white = 0xffeff5ff, muted = 0xffa8b7d3;
 constexpr Ink cyan = 0xff42ddff, violet = 0xffbfa4ff, magenta = 0xffd040ff;
 
