@@ -45,7 +45,8 @@ struct Feed
     std::atomic<bool> drives { false };
     std::atomic<float> control[3] {};
     std::atomic<float> meters[6] {}; // input L/R, distortion L/R, output L/R
-    std::atomic<uint32_t> blocks { 0 };
+    std::atomic<uint32_t> blocks { 0 }, audibleBlocks { 0 };
+    std::atomic<uint64_t> watchAudioUntil { 0 }; // SP-16 keeps calling process even while silent
     std::atomic<uint64_t> frames { 0 }; // frames rendered, so a second is a second at any block size
 };
 
@@ -140,9 +141,12 @@ inline void designCube (int cube, const Position& p, float emphasis, float rate,
         design (cubeTable (cube), p, emphasis, rate, d);
 }
 
+namespace sp16 { struct Editor; }
+
 class Screen final : public hdui::Page
 {
     friend struct TilesAccess;
+    friend struct sp16::Editor;
 public:
     // The page's own buttons on FILTER (not parameters).
     static constexpr uint32_t copyButton = 1000, restoreButton = 1001;
@@ -162,6 +166,112 @@ public:
         groupList[6] = { "ENV", envelope, 6 }, groupList[7] = { "OUT", out, 4 };
     }
 
+    // Direct group and row selection on the SP-16 touchscreen uses the same cursor as the selector.
+    void selectGroup (int group)
+    {
+        if (group < 0 || group >= groupCount() || current == group) return;
+        current = group;
+        editing = editingStep = restoreArmed = seqRestoreArmed = false;
+    }
+
+    const char* groupName (int i) const { return groupAt(i).name; }
+
+    void sixKnobs (uint32_t ids[6]) const
+    {
+        using namespace ParamId;
+        std::fill_n (ids, 6, hdui::noParam);
+        if (current == cubeGroup || current == seqGroup)
+        {
+            static constexpr uint32_t cubeIds[6] = {morph, freq, transform, emphasis, filter, glide};
+            static constexpr uint32_t seqIds[6] = {sequence, incClock, decClock, resetClock, envTrigger, trigLevel};
+            std::copy_n (current == cubeGroup ? cubeIds : seqIds, 6, ids);
+            return;
+        }
+        const auto& g = group();
+        const int start = (cursor[current] / 6) * 6;
+        for (int i = 0; i < 6 && start + i < g.count; ++i)
+        {
+            const auto id = g.fields[start + i].id;
+            if (paramIndex(id) >= 0) ids[i] = id;
+        }
+    }
+
+    // Standard clap.remote-controls pages (SPEC 6.2): 12 six-encoder pages mirroring sixKnobs across all 8 tabs.
+    static constexpr uint32_t remotePageCount = 12;
+
+    static bool remotePageInfo (uint32_t index, uint32_t ids[6], const char*& name)
+    {
+        using namespace ParamId;
+        if (index >= remotePageCount || ids == nullptr)
+            return false;
+        std::fill_n (ids, 6, hdui::noParam);
+        auto fillFields = [&] (const hdui::Field* fields, int count, int start) {
+            for (int i = 0; i < 6 && start + i < count; ++i)
+            {
+                const auto id = fields[start + i].id;
+                if (paramIndex (id) >= 0)
+                    ids[i] = id;
+            }
+        };
+        switch (index)
+        {
+            case 0:
+            {
+                static constexpr uint32_t p[6] = { morph, freq, transform, emphasis, filter, glide };
+                std::copy_n (p, 6, ids);
+                name = "CUBE";
+                return true;
+            }
+            case 1: fillFields (filterRows, filterCount, 0); name = "FILTER 1/3"; return true;
+            case 2: fillFields (filterRows, filterCount, 6); name = "FILTER 2/3"; return true;
+            case 3: fillFields (filterRows, filterCount, 12); name = "FILTER 3/3"; return true;
+            case 4:
+            {
+                static constexpr uint32_t p[6] = { sequence, incClock, decClock, resetClock, envTrigger, trigLevel };
+                std::copy_n (p, 6, ids);
+                name = "SEQ";
+                return true;
+            }
+            case 5: fillFields (trig, 9, 0); name = "TRIG 1/2"; return true;
+            case 6: fillFields (trig, 9, 6); name = "TRIG 2/2"; return true;
+            case 7: fillFields (knobsRows, 5, 0); name = "KNOBS"; return true;
+            case 8: fillFields (lfo, 7, 0); name = "LFO 1/2"; return true;
+            case 9: fillFields (lfo, 7, 6); name = "LFO 2/2"; return true;
+            case 10: fillFields (envelope, 6, 0); name = "ENV"; return true;
+            case 11: fillFields (out, 4, 0); name = "OUT"; return true;
+            default: return false;
+        }
+    }
+
+    uint32_t currentRemotePageId() const
+    {
+        switch (current)
+        {
+            case 0: return 0; // CUBE
+            case 1: return 1u + (uint32_t) std::min (cursor[1] / 6, 2); // FILTER 1/3..3/3
+            case 2: return 4; // SEQ
+            case 3: return 5u + (uint32_t) std::min (cursor[3] / 6, 1); // TRIG 1/2..2/2
+            case 4: return 7; // KNOBS
+            case 5: return 8u + (uint32_t) std::min (cursor[5] / 6, 1); // LFO 1/2..2/2
+            case 6: return 10; // ENV
+            case 7: return 11; // OUT
+            default: return 0;
+        }
+    }
+
+    // Someone who draws the responses at their own columns (the SP-16 editor: one for every LCD pixel across its plot)
+    // takes each new design here, and this page's own `cols` columns are then not worked out. A page is drawn one way
+    // or the other, never both in turn: a slice one of them took is not in the other's rows (no host draws both).
+    struct ResponseSink
+    {
+        virtual void timeSlice (int index, const Design& d, float level) = 0;  // the waterfall's slice `index`
+        virtual void rightChannel (const Design& d, float level) = 0;         // the right channel, while it differs
+        virtual void morphSlice (int index, const Design& d, float level) = 0; // MORPH view's slice `index`
+    protected:
+        ~ResponseSink() = default;
+    };
+    ResponseSink* responseSink = nullptr;
+
     bool inFxChain = false; // the chain strip shows a single response, independent of the full page’s TIME/MORPH setting
 
     // The graphs move by themselves: sound ran through the filter lately, or MORPH view's landscape is still catching
@@ -178,7 +288,9 @@ public:
 
     bool bodyAtRest (const hdui::Host& h) const { return ! newBlocks() && ! animating (h); }
     // The sound ran a block the page has not shown yet.
-    bool newBlocks() const { return feed.blocks.load (std::memory_order_acquire) != seenBlocks; }
+    bool useAudibleBlocks = false;
+    uint32_t activityBlocks() const { return (useAudibleBlocks ? feed.audibleBlocks : feed.blocks).load (std::memory_order_acquire); }
+    bool newBlocks() const { return activityBlocks() != seenBlocks; }
 
     // The page is awake for awakeMs from the last time it was woken (it opened, an input, a value or a knob changed,
     // sound ran; cortex.cpp). The title moves while it is awake or anything else moves (the graphs, the song playing;
@@ -212,7 +324,7 @@ public:
             relabel();
             return;
         }
-        const uint32_t blocks = feed.blocks.load (std::memory_order_acquire);
+        const uint32_t blocks = activityBlocks();
         if (blocks != seenBlocks)
             seenBlocks = blocks, lastBlockMs = nowMs, heard = true;
         const uint32_t presetRevision = feed.presetRevision.load (std::memory_order_relaxed);
@@ -267,15 +379,21 @@ public:
             Design d;
             designCube (cube, pointL, emphasis, rate, d);
             sliceHead = (sliceHead + 1) % slices;
-            for (int i = 0; i < cols; ++i)
-                sliceDb[sliceHead][i] = responseDbAt (d, columnT[i]) + level;
+            if (responseSink != nullptr)
+                responseSink->timeSlice (sliceHead, d, level);
+            else
+                for (int i = 0; i < cols; ++i)
+                    sliceDb[sliceHead][i] = responseDbAt (d, columnT[i]) + level;
             sliceCount = std::min (sliceCount + 1, slices);
             if (splitNow)
             {
                 designCube (cube, pointR, emphasis, rate, d);
                 const float right = store.used (slotNow) ? store.field (slotNow, fieldGainRight) : 0.0f;
-                for (int i = 0; i < cols; ++i)
-                    rightDb[i] = responseDbAt (d, columnT[i]) + right;
+                if (responseSink != nullptr)
+                    responseSink->rightChannel (d, right);
+                else
+                    for (int i = 0; i < cols; ++i)
+                        rightDb[i] = responseDbAt (d, columnT[i]) + right;
             }
             lastSliceMs = nowMs, shownCube = cube, shownEmphasis = emphasis, shownRate = rate, shownRight = pointR, shownSplit = splitNow;
             shownLevel = level;
@@ -864,6 +982,31 @@ private:
         }
     }
 
+    void updateMorphSlices()
+    {
+        const int cube = store.cubeOf (slotNow);
+        const float emphasis = value (ParamId::emphasis), level = levelOf (slotNow);
+        const bool reshaped = cube != morphCube || emphasis != morphEmphasis || rate != morphRate;
+        const int start = morphNext;
+        for (int k = 0, budget = reshaped ? morphSlices : 3; k < morphSlices && budget > 0; ++k)
+        {
+            const int s = (start + k) % morphSlices;
+            if (! reshaped && morphAt[s].y == pointL.y && morphAt[s].z == pointL.z)
+                continue;
+            Design d;
+            designCube (cube, { (float) s / (morphSlices - 1), pointL.y, pointL.z }, emphasis, rate, d);
+            if (responseSink != nullptr)
+                responseSink->morphSlice (s, d, level);
+            else
+                for (int i = 0; i < cols; ++i)
+                    morphDb[s][i] = responseDbAt (d, columnT[i]) + level;
+            morphAt[s] = { 0.0f, pointL.y, pointL.z };
+            morphNext = (s + 1) % morphSlices;
+            --budget;
+        }
+        morphCube = cube, morphEmphasis = emphasis, morphRate = rate;
+    }
+
     void drawWaterfall (hdui::Raster& r, const hdui::Host& h, int x0, int base)
     {
         const hdui::Ink hi = accent (h);
@@ -884,24 +1027,7 @@ private:
             // MORPH: the Morph axis from 0 (front) to 1 (back), the response now lit where it is.
             // The landscape follows Freq and Transform a few slices a frame (all of it within four frames), so a
             // moving point costs a few responses a frame, not twelve; a new cube, Emphasis or rate redraws it at once.
-            const int cube = store.cubeOf (slotNow);
-            const float emphasis = value (ParamId::emphasis), level = levelOf (slotNow);
-            const bool reshaped = cube != morphCube || emphasis != morphEmphasis || rate != morphRate;
-            const int start = morphNext;
-            for (int k = 0, budget = reshaped ? morphSlices : 3; k < morphSlices && budget > 0; ++k)
-            {
-                const int s = (start + k) % morphSlices;
-                if (! reshaped && morphAt[s].y == pointL.y && morphAt[s].z == pointL.z)
-                    continue;
-                Design d;
-                designCube (cube, { (float) s / (morphSlices - 1), pointL.y, pointL.z }, emphasis, rate, d);
-                for (int i = 0; i < cols; ++i)
-                    morphDb[s][i] = responseDbAt (d, columnT[i]) + level;
-                morphAt[s] = { 0.0f, pointL.y, pointL.z };
-                morphNext = (s + 1) % morphSlices;
-                --budget;
-            }
-            morphCube = cube, morphEmphasis = emphasis, morphRate = rate;
+            updateMorphSlices();
             const float now = pointL.x;
             bool nowDrawn = false;
             for (int s = 0; s < morphSlices; ++s) // front to back, the response now where it sits among them

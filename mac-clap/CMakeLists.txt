@@ -10,6 +10,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(CLAP_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../third_party/clap/include")
+# The SP-16 editor is part of the plug-in's source (a desktop host never asks for it): its screen's headers.
+set(SIXTEEN_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../third_party/sp16plugins")
 set(DESKTOP_DIR "${CMAKE_SOURCE_DIR}/desktop")
 set(TARGET_NAME "CortexFilter")
 set(SLUG "cortex_filter")
@@ -25,6 +27,7 @@ add_library(${SLUG}_inner OBJECT
 target_compile_definitions(${SLUG}_inner PRIVATE clap_entry=hdslave_inner_clap_entry)
 target_include_directories(${SLUG}_inner PRIVATE
     "${CLAP_INCLUDE_DIR}"
+    "${SIXTEEN_INCLUDE_DIR}"
     "${CMAKE_SOURCE_DIR}/src"
     "${DESKTOP_DIR}"
 )
@@ -109,7 +112,7 @@ endif()
 if(NOT MSVC)
     add_executable(load_test "${CMAKE_SOURCE_DIR}/tests/load_test.cpp" "${CMAKE_SOURCE_DIR}/src/cortex.cpp")
     target_compile_definitions(load_test PRIVATE HDSLAVE_LOAD_HOOK)
-    target_include_directories(load_test PRIVATE "${CLAP_INCLUDE_DIR}" "${CMAKE_SOURCE_DIR}/src" "${DESKTOP_DIR}")
+    target_include_directories(load_test PRIVATE "${CLAP_INCLUDE_DIR}" "${SIXTEEN_INCLUDE_DIR}" "${CMAKE_SOURCE_DIR}/src" "${DESKTOP_DIR}")
     target_compile_options(load_test PRIVATE -O2 -ffp-contract=fast -fno-math-errno -fno-trapping-math)
 endif()
 

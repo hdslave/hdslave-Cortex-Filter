@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <numeric>
 
 namespace cortex
@@ -66,6 +68,74 @@ __attribute__ ((always_inline)) inline PairCoefs scaleCoefs (const PairCoefs& a,
     return { a.a1 * s, a.a2 * s, a.a3 * s, a.m0 * s, a.m1 * s, a.m2 * s };
 }
 
+#if CORTEX_NEON32
+// a > b on each of four lanes, all ones or none (the instruction itself: this compiler makes arm_neon.h's float
+// compares scalar code a lane), and whether any lane is set.
+__attribute__ ((always_inline)) inline uint32x4_t aboveQuad (float32x4_t a, float32x4_t b)
+{
+    uint32x4_t lanes;
+    __asm__ ("vcgt.f32 %q0, %q1, %q2" : "=w" (lanes) : "w" (a), "w" (b));
+    return lanes;
+}
+__attribute__ ((always_inline)) inline bool anyQuad (uint32x4_t lanes)
+{
+    const uint32x2_t halves = vorr_u32 (vget_low_u32 (lanes), vget_high_u32 (lanes));
+    return vget_lane_u32 (vpmax_u32 (halves, halves), 0) != 0;
+}
+#endif
+
+// A band's twelve coefficients moved about (on the SP-16 three NEON registers' worth: moves round nothing, so these
+// need no word on the thread's rounding): one set copied, and emptied.
+__attribute__ ((always_inline)) inline void copyCoefs (PairCoefs& to, const PairCoefs& from)
+{
+#if CORTEX_NEON32
+    const float* const f = reinterpret_cast<const float*> (&from);
+    float* const t = reinterpret_cast<float*> (&to);
+    const float32x4_t a = vld1q_f32 (f), b = vld1q_f32 (f + 4), c = vld1q_f32 (f + 8);
+    vst1q_f32 (t, a), vst1q_f32 (t + 4, b), vst1q_f32 (t + 8, c);
+#else
+    to = from;
+#endif
+}
+__attribute__ ((always_inline)) inline void clearCoefs (PairCoefs& to)
+{
+#if CORTEX_NEON32
+    float* const t = reinterpret_cast<float*> (&to);
+    const float32x4_t zero = vdupq_n_f32 (0.0f);
+    vst1q_f32 (t, zero), vst1q_f32 (t + 4, zero), vst1q_f32 (t + 8, zero);
+#else
+    to = PairCoefs {};
+#endif
+}
+// A pair's step a frame from `now` to `target` over a control step, in NEON where `neon` says the thread rounds as
+// NEON does.
+__attribute__ ((always_inline)) inline Pair stepPair (const Pair& target, const Pair& now, float inv, [[maybe_unused]] bool neon)
+{
+#if CORTEX_NEON32
+    if (neon)
+        return (Pair) vmul_n_f32 (vsub_f32 ((float32x2_t) target, (float32x2_t) now), inv);
+#endif
+    return (target - now) * inv;
+}
+// A band's step a frame from `now` to `target` over a control step (scaleCoefs of subCoefs), in NEON where `neon`
+// says the thread rounds as NEON does.
+__attribute__ ((always_inline)) inline void stepCoefs (PairCoefs& step, const PairCoefs& target, const PairCoefs& now, float inv, [[maybe_unused]] bool neon)
+{
+#if CORTEX_NEON32
+    if (neon)
+    {
+        const float* const to = reinterpret_cast<const float*> (&target);
+        const float* const at = reinterpret_cast<const float*> (&now);
+        float* const s = reinterpret_cast<float*> (&step);
+        const float32x4_t by = vdupq_n_f32 (inv);
+        for (int k = 0; k < 12; k += 4)
+            vst1q_f32 (s + k, vmulq_f32 (vsubq_f32 (vld1q_f32 (to + k), vld1q_f32 (at + k)), by));
+        return;
+    }
+#endif
+    step = scaleCoefs (subCoefs (target, now), inv);
+}
+
 // A value from 32 bits: the same for the same cycle (S&H and Drift follow the song's place).
 inline float hashUnit (int64_t n, uint32_t axis)
 {
@@ -74,12 +144,42 @@ inline float hashUnit (int64_t n, uint32_t axis)
     return (float) (x >> 40) * (2.0f / 16777216.0f) - 1.0f;
 }
 
+// floor() of a count of cycles. On the SP-16's ARMv7 floor is a call into the C library and a double to a 64-bit
+// whole number another into the compiler's; a count that fits 32 bits (two billion cycles: the LFO's own is kept
+// under 1e9, the song's is as large as its place) is cut to a whole number by one instruction and put right if that
+// rounded it up. The same value, but for a count of -0, which the LFO's place and its phase never add up to.
+struct Whole
+{
+    double value;
+    int64_t count;
+};
+inline Whole wholeCycles (double cycles)
+{
+#if defined(__arm__)
+    uint64_t bits;
+    std::memcpy (&bits, &cycles, sizeof (bits));
+    if (((uint32_t) (bits >> 52) & 0x7ffu) < 1023u + 31u) // under 2^31 either way, told from the exponent
+    {
+        int32_t count = (int32_t) cycles;
+        double value = (double) count;
+        // Cut towards zero, a count under zero that is not whole came out one too high. A compare tells, but for one
+        // too small for a double's full precision, which a thread that flushes such numbers compares as 0: its bits.
+        if (value > cycles || (count == 0 && (bits >> 63) != 0 && (bits << 1) != 0))
+            value -= 1.0, count -= 1;
+        return { value, count };
+    }
+#endif
+    const double value = std::floor (cycles);
+    return { value, (int64_t) value };
+}
+
 // The LFO's value (-1..1) `cycles` cycles from its start, for axis 0-2 (the random shapes draw per axis).
 inline float lfoValue (Shape shape, double cycles, uint32_t axis)
 {
-    const double whole = std::floor (cycles);
+    const Whole cycle = wholeCycles (cycles);
+    const double whole = cycle.value;
     const float u = (float) (cycles - whole);
-    const int64_t n = (int64_t) whole;
+    const int64_t n = cycle.count;
     switch (shape)
     {
         case Shape::sine: return std::sin (2.0f * pi * u);
@@ -423,6 +523,11 @@ public:
             const uint32_t run = std::min (n, untilTick);
             const float* l = inL != nullptr ? inL : silence; // no input: a control step of silence
             const float* r = inR != nullptr ? inR : l;
+#if CORTEX_NEON32
+            if (asNeon)
+                runStep (l, r, outL, outR, run);
+            else
+#endif
             if (driving)
                 distorting ? runBands<true, true> (l, r, outL, outR, run) : runBands<true, false> (l, r, outL, outR, run);
             else
@@ -467,26 +572,26 @@ public:
     // Whether anyone is reading the bend meter (the page is being painted): the peaks are not tracked without a
     // reader. They never feed the sound, so this cannot move it.
     void bendMetering (bool on) { bendOn = on; }
+    // Whether the thread's floating point rounds as NEON does: to nearest, denormals flushed to zero (DriftOS's audio
+    // thread). Only then does the unit's NEON step stand for the scalar one, bit for bit; told before each block.
+    void roundsAsNeon ([[maybe_unused]] bool yes)
+    {
+#if CORTEX_NEON32
+        asNeon = yes;
+#endif
+    }
 
-    // Whether the sound must go on running through silence to stay right; the plug-in then asks the host to run it.
-    // hdslaveOS lets an effect sleep once its input and output have been under -100 dB for half a second (or the tail
-    // it reports, at most 10 s): it is not run at all then. The sequence and the LFO do not keep it awake: on waking,
-    // slept() moves them on by the frames slept, which CLAP's steady_time tells (hdslaveOS from 0.8.3-hdslave.4), to
-    // where the song had got to; hdslaveOS also runs it for the block in which the transport starts, stops or jumps.
-    // On a host whose steady_time stands still asleep, it takes the song's place and tempo from the transport of the
-    // block it wakes in (transport() anchors again on any place but the one its frames lead to) and catches up on the
-    // clocks the song passed playing on (runClocks()); there a loop going round, a locate back or a Stop during a rest
-    // leaves the sequence behind by the clocks the song passed while it slept, until a Reset, a Play or a new sequence.
-    // The envelope follower cannot wait: asleep it stops where it is, so Env Trigger would never re-arm and the next
-    // sound would start the point from there, and it cannot be settled to the bit afterwards (a float falling a
-    // sample at a time, with fused multiply-adds: no closed form gives its roundings, and walking it is unbounded).
-    // While anything reads it, it runs until what it follows (Env Gain taken off) is under the host's own -100 dB;
-    // then the effect sleeps as before.
-    bool keepAwake() const { return envRead() && (env > envRest * envGainNow || envNorm != 0.0f); }
+    // A clocked sequence can switch filters during silence. Keep processing so the selected filter and its
+    // fades are current at the first returning input sample, even if the host has no steady clock.
+    // The follower also needs every frame while its decay can still affect the sound or re-arm a trigger.
+    bool keepAwake() const
+    {
+        return (songPlaying && sequencing() && (clock[0] != 0 || clock[1] != 0 || clock[2] != 0))
+            || (envRead() && (env > envRest * envGainNow || envNorm != 0.0f));
+    }
     static constexpr float envRest = 1e-5f;
 
 private:
-    float rate = 48000.0f;
     const float silence[controlFrames] {};
     Store store;
     Sequencer seq;
@@ -503,7 +608,8 @@ private:
     float trigLevelDb = -18.0f;
     bool gateHigh[3] = {};
 
-    // What they come to.
+    // What they come to, with the sample rate they come to it at (here, beside what a control step reads).
+    float rate = 48000.0f;
     float glideCoef = 1.0f, smoothCoef = 1.0f, tickSmooth = 1.0f, envSmoothCoef = 1.0f, filterGlideCoef = 1.0f, lfoStep = 0.0f;
     float driveTarget = 1.0f, compTarget = 1.0f, outTarget = 1.0f, envGainLin = 1.0f, attackCoef = 1.0f, releaseCoef = 1.0f;
 
@@ -522,7 +628,17 @@ private:
     double anchorBeats = 0.0, beatsPerFrame = 120.0 / 60.0 / 48000.0;
     uint64_t frame = 0, anchorFrame = 0; // frames rendered since activation; the one the song's place was taken at
     uint32_t untilTick = 0;
-    double songBeatsAt (uint64_t at) const { return anchorBeats + (double) (at - anchorFrame) * beatsPerFrame; }
+    double songBeatsAt (uint64_t at) const
+    {
+        const uint64_t frames = at - anchorFrame;
+#if defined(__arm__) && ! defined(__aarch64__)
+        // A count that fits 32 bits (a day of frames) becomes a double in one instruction there; a 64-bit one in a
+        // call into the compiler's library. The same number.
+        if (frames <= 0xffffffffull)
+            return anchorBeats + (double) (uint32_t) frames * beatsPerFrame;
+#endif
+        return anchorBeats + (double) frames * beatsPerFrame;
+    }
     // The song's line as the host told it: where it last started, jumped by more than a 64th note or changed tempo,
     // and the place told last. Over a second or more of it, its pace is the host's own: off the tempo by MTC's trim.
     double lineBeats = 0.0, toldBeats = 0.0;
@@ -532,7 +648,15 @@ private:
     Position pointL, pointR, designedL, designedR;
     int designedCube = -2;
     float designedEmphasis = 0.0f;
-    Design designL, designR;
+    // What a side's design comes to besides its bands' coefficients (those go straight into pairTarget: designAt).
+    struct Levels
+    {
+        int bands = 0;
+        float wet = 1.0f, dryGain = 0.0f, gain = 1.0f, parallel = 0.0f;
+        bool tailLowpass = false;
+    };
+    Levels designL, designR;
+    RateConstants rateConstants; // designAt()
     int bandsNow = 0;
     bool pairedSplit = false; // pairs[] hold two designs (Spread) or one twice
     PairCoefs pairs[maxBands] {}, pairTarget[maxBands] {}, pairStep[maxBands] {};
@@ -551,6 +675,20 @@ private:
     bool filterSettled = false;
     // What the gains and the distortion were last worked out for.
     float levelsUsed[2] = { -1.0f, -1.0f }, distUsed[2] = { 1e9f, 1e9f };
+    // A level in dB as a gain, kept with the dB it was worked out for: while the point moves the filter is designed
+    // again every control step, and its distortion and levels with it, though their dB mostly stand still. The same
+    // exp2 of the same number.
+    struct KeptGain
+    {
+        float db = std::numeric_limits<float>::quiet_NaN(), gain = 1.0f;
+    };
+    KeptGain bendGain[2], levelGain[2];
+    static float gainOf (float db, KeptGain& kept)
+    {
+        if (db != kept.db)
+            kept.db = db, kept.gain = std::exp2 (db * dbToLog2);
+        return kept.gain;
+    }
     int distCube = -3;
     float controlNow[3] = {};
 
@@ -570,6 +708,9 @@ private:
     // The distortion's meter.
     float distPeak[2] = {};
     bool bendOn = true; // tracked unless the plug-in says nobody is reading (bendMetering)
+#if CORTEX_NEON32
+    bool asNeon = false; // roundsAsNeon()
+#endif
 
     static float onePole (float seconds, float frames, float rate) { return seconds <= 0.0f ? 1.0f : 1.0f - std::exp (-frames / (seconds * rate)); }
     template <size_t N>
@@ -636,7 +777,17 @@ private:
     // A glide's step; it lands on its value once close (or once a step is too small to move it in a float).
     static float glideTo (float now, float to, float coef)
     {
+#if CORTEX_NEON32
+        // A step of nothing (a knob at rest: most of them, most of the time) leaves `now`, which the line below then
+        // answers with `to`: told here by the product alone. (Only where the product is a number of its own: a
+        // fused multiply-add has none.)
+        const float step = (to - now) * coef;
+        if (step == 0.0f)
+            return to;
+        const float next = now + step;
+#else
         const float next = now + (to - now) * coef;
+#endif
         return next == now || std::fabs (to - next) < 1e-5f ? to : next;
     }
 
@@ -826,6 +977,68 @@ private:
 
     // The control step: the sequencer, the LFO, the envelope, the glides, the filter heard and its settings, the
     // point each channel is at and its filter.
+    // Whether some band's state is large enough for the sum of its four numbers to be anything but finite: on the
+    // SP-16, told from their exponents alone (all four under 2^100 cannot add up to an infinity, and none is one or
+    // not a number), a register a band; elsewhere always, and the sums decide.
+    bool mayHaveBlown() const
+    {
+#if CORTEX_NEON32
+        static_assert (sizeof (PairState) == 4 * sizeof (float), "a band's state in one register");
+        uint32x4_t most = vdupq_n_u32 (0);
+        for (int b = 0; b < bandsNow; ++b)
+            most = vmaxq_u32 (most, vshlq_n_u32 (vreinterpretq_u32_f32 (vld1q_f32 (reinterpret_cast<const float*> (&state[b]))), 1)); // the sign shifted out
+        const uint32x2_t top = vmax_u32 (vget_low_u32 (most), vget_high_u32 (most));
+        return std::max (vget_lane_u32 (top, 0), vget_lane_u32 (top, 1)) >= (uint32_t) (127 + 100) << 24;
+#else
+        return true;
+#endif
+    }
+
+    // Whether this thread is known to round as NEON does (the SP-16 only: roundsAsNeon()).
+    bool roundsNeon() const
+    {
+#if CORTEX_NEON32
+        return asNeon;
+#else
+        return false;
+#endif
+    }
+
+    // Where designAs puts one side's design for the sound: its levels in that side's Levels, its bands' coefficients
+    // straight into the side's lane of pairTarget (both lanes while the two sides are one), which is where a control
+    // step takes them from. No copy of them is kept beside it.
+    struct Into
+    {
+        int& bands;
+        bool& tailLowpass;
+        float &gain, &parallel, &wet, &dryGain;
+        PairCoefs* const target;
+        const int lane;
+        const bool both;
+        void setBand (int b, float a1, float a2, float a3, float m0, float m1, float m2, float, float) const
+        {
+            PairCoefs& t = target[b];
+            t.a1[lane] = a1, t.a2[lane] = a2, t.a3[lane] = a3, t.m0[lane] = m0, t.m1[lane] = m1, t.m2[lane] = m2;
+            if (both)
+                t.a1[1] = a1, t.a2[1] = a2, t.a3[1] = a3, t.m0[1] = m0, t.m1[1] = m1, t.m2[1] = m2;
+        }
+    };
+
+    // morph.h's design at the engine's rate for one side (lane 0 the left, 1 the right; `both`: the left's, for
+    // both), its constants kept here (worked out on the thread that designs, when the rate has changed).
+    void designAt (const CubeTable& cube, const Position& p, Levels& levels, int lane, bool both)
+    {
+        if (rateConstants.rate != rate)
+            rateConstants = rateConstantsOf (rate);
+        Into into { levels.bands, levels.tailLowpass, levels.gain, levels.parallel, levels.wet, levels.dryGain, pairTarget, lane, both };
+#if CORTEX_NEON32
+        if (asNeon)
+            designAs<true> (cube, p, emphasisNow, rateConstants, into);
+        else
+#endif
+            designAs<false> (cube, p, emphasisNow, rateConstants, into);
+    }
+
     void tick()
     {
         untilTick = controlFrames;
@@ -834,7 +1047,7 @@ private:
         if (ramping)
         {
             for (int b = 0; b < bandsNow; ++b)
-                pairs[b] = pairTarget[b];
+                copyCoefs (pairs[b], pairTarget[b]);
             wetPair = wetTarget, dryPair = dryTarget;
             distDrive = distDriveTarget, distPost = distPostTarget;
             distSatIn = distSatInTarget, distSatOut = distSatOutTarget;
@@ -844,7 +1057,7 @@ private:
         // The envelope, from -48 dB to 0 dB (read only if something uses it). Triggers use exact linear dB so Trig
         // Level stays calibrated; axis modulation uses a quadratic curve smoothed over 2.5 ms so quiet tails close
         // the filter and fast bass attacks don't inject 110 Hz FM ripple into cutoff.
-        if (! (env < 1e30f))
+        if CORTEX_SELDOM (! (env < 1e30f))
             env = 0.0f;
         const bool envNeeded = envRead();
         const float envDb = envNeeded ? std::clamp ((6.0206f * std::log2 (env + 1e-12f) - envFloorDb) / -envFloorDb, 0.0f, 1.0f) : 0.0f;
@@ -866,14 +1079,14 @@ private:
             if (lfoDepthNow[a] != 0.0f) // an axis the LFO does not move needs no value
                 lfo[a] = lfoValue (shape, lfoCycles + (double) (phaseOffset * (float) a), a);
         lfoCycles += beatsLong > 0.0 ? (double) controlFrames * beatsPerFrame / beatsLong : (double) lfoStep;
-        if (lfoCycles > 1e9) // a free LFO left running for years: keep the double's precision
+        if CORTEX_SELDOM (lfoCycles > 1e9) // a free LFO left running for years: keep the double's precision
             lfoCycles -= std::floor (lfoCycles);
 
         // A new filter (or a new cube in the one heard): if both slots share the same non-Null cube and differ in
         // offsets/gains/levels/distortion (e.g. Acid Steps), morph smoothly over Enter Fade without dipping to silence
         // or wiping the filter state. Otherwise dip down over Exit Fade, clear state at zero, and fade back in.
         const int slot = targetSlot(), cube = store.cubeOf (slot);
-        if (slot != loadedSlot || cube != cubeIndex)
+        if CORTEX_SELDOM (slot != loadedSlot || cube != cubeIndex)
         {
             const bool sameCubeMorph = designed && cube == cubeIndex && cube >= 0 && switchDir == 0 && slotSettingsDiffer (loadedSlot, slot);
             if (sameCubeMorph)
@@ -903,7 +1116,7 @@ private:
 
         // The filter's settings: its offsets and gains, its levels and distortion (read again only when the bank
         // changed or another filter came in; glided only until they land).
-        if (snapFilter || loadedSlot != readSlot || store.changes() != readChanges)
+        if CORTEX_SELDOM (snapFilter || loadedSlot != readSlot || store.changes() != readChanges)
         {
             readSlot = loadedSlot, readChanges = store.changes();
             for (int a = 0; a < 3; ++a)
@@ -914,7 +1127,7 @@ private:
             transformDist = used && store.field (loadedSlot, fieldTransformDist) >= 0.5f;
             filterSettled = false;
         }
-        if (! filterSettled)
+        if CORTEX_SELDOM (! filterSettled)
         {
             const float s = snapFilter ? 1.0f : filterGlideCoef;
             bool landed = true;
@@ -968,38 +1181,36 @@ private:
         const bool cubeChanged = designedCube != cubeIndex;
         const bool again = ! designed || cubeChanged || designedEmphasis != emphasisNow;
         bool changed = again || splitNow != pairedSplit;
-        if (cubeIndex < 0) // Null: no bands, the input as it is
+        if CORTEX_SELDOM (cubeIndex < 0) // Null: no bands, the input as it is
         {
             if (again)
-            {
-                designL = Design {};
-                designL.bands = 0, designL.wet = 1.0f, designL.dryGain = 0.0f, designL.gain = 1.0f, designL.parallel = 0.0f;
-                designR = designL;
-            }
+                designL = designR = Levels {};
             designedL = l, designedR = r;
         }
         else
         {
             const CubeTable& cubeNow = cubeTable (cubeIndex);
+            bool leftAgain = false;
             if (again || l != designedL)
-                design (cubeNow, l, emphasisNow, rate, designL), designedL = l, changed = true;
+                designAt (cubeNow, l, designL, 0, ! splitNow), designedL = l, changed = leftAgain = true;
             if (splitNow && (again || r != designedR))
-                design (cubeNow, r, emphasisNow, rate, designR), designedR = r, changed = true;
+                designAt (cubeNow, r, designR, 1, false), designedR = r, changed = true;
+            // The two sides one again, with the left where it was: its coefficients are the right's too.
+            if CORTEX_SELDOM (! splitNow && pairedSplit && ! leftAgain)
+                for (int b = 0; b < designL.bands; ++b)
+                {
+                    PairCoefs& t = pairTarget[b];
+                    t.a1[1] = t.a1[0], t.a2[1] = t.a2[0], t.a3[1] = t.a3[0], t.m0[1] = t.m0[0], t.m1[1] = t.m1[0], t.m2[1] = t.m2[0];
+                }
         }
-        if (again && cubeChanged)
+        if CORTEX_SELDOM (again && cubeChanged)
             for (int b = designL.bands; b < maxBands; ++b) // bands a new cube does not use start empty if it later does
                 state[b] = PairState {};
         designed = true, designedCube = cubeIndex, designedEmphasis = emphasisNow;
-        const Design& dr = splitNow ? designR : designL;
+        const Levels& dr = splitNow ? designR : designL;
         bandsNow = designL.bands;
         tailLpNow = designL.tailLowpass;
         pairedSplit = splitNow;
-        for (int b = 0; changed && b < bandsNow; ++b) // the two sides' coefficients side by side, when they moved
-        {
-            const BandCoefs &cl = designL.band[b], &cr = dr.band[b];
-            pairTarget[b] = { Pair { cl.a1, cr.a1 }, Pair { cl.a2, cr.a2 }, Pair { cl.a3, cr.a3 }, Pair { cl.m0, cr.m0 }, Pair { cl.m1, cr.m1 },
-                              Pair { cl.m2, cr.m2 } };
-        }
 
         // The distortion inside the filter: the cube's linear gain compensation is staged BEFORE the band chain on
         // distorting sides so resonant cubes don't saturate prematurely at negative Dist settings or lose ceiling
@@ -1022,7 +1233,7 @@ private:
                 const float db = c == 0 ? dbL : dbR;
                 const float cubeGain = c == 0 ? designL.gain : dr.gain;
                 on[c] = db > distLowest && cubeIndex >= 0 ? 1.0f : 0.0f;
-                const float drv = on[c] != 0.0f ? std::exp2 (db * dbToLog2) : 1.0f;
+                const float drv = on[c] != 0.0f ? gainOf (db, bendGain[c]) : 1.0f;
                 if (on[c] == 0.0f)
                     pre[c] = 1.0f, post[c] = 1.0f, sIn[c] = 1.0f, sOut[c] = 1.0f;
                 else if (drv < 1.0f)
@@ -1040,7 +1251,7 @@ private:
             distOn = Pair { on[0], on[1] };
             distUsed[0] = dbL, distUsed[1] = dbR, distCube = cubeIndex;
         }
-        if (distToggle && wasDesigned && ! cubeChanged)
+        if CORTEX_SELDOM (distToggle && wasDesigned && ! cubeChanged)
             for (int b = 0; b < bandsNow; ++b)
                 state[b].ic1 *= toggleStateRatio, state[b].ic2 *= toggleStateRatio;
 
@@ -1049,8 +1260,8 @@ private:
         const bool gainsDirty = changed || distToggle || levelDbNow[0] != levelsUsed[0] || levelDbNow[1] != levelsUsed[1];
         if (gainsDirty)
         {
-            const float gl = levelDbNow[0] == 0.0f ? 1.0f : std::exp2 (levelDbNow[0] * dbToLog2);
-            const float gr = levelDbNow[1] == 0.0f ? 1.0f : std::exp2 (levelDbNow[1] * dbToLog2);
+            const float gl = levelDbNow[0] == 0.0f ? 1.0f : gainOf (levelDbNow[0], levelGain[0]);
+            const float gr = levelDbNow[1] == 0.0f ? 1.0f : gainOf (levelDbNow[1], levelGain[1]);
             const float wl = distOn[0] > 0.5f ? (1.0f - designL.parallel) * gl : designL.wet * gl;
             const float wr = distOn[1] > 0.5f ? (1.0f - dr.parallel) * gr : dr.wet * gr;
             wetTarget = Pair { wl, wr }, dryTarget = Pair { designL.dryGain * gl, dr.dryGain * gr };
@@ -1066,21 +1277,27 @@ private:
         if (! doSnap && (changed || gainsDirty || (distDirty && ! distToggle)))
         {
             constexpr float inv = 1.0f / (float) controlFrames;
+            const bool neon = roundsNeon();
             for (int b = 0; b < bandsNow; ++b)
-                pairStep[b] = changed ? scaleCoefs (subCoefs (pairTarget[b], pairs[b]), inv) : PairCoefs {};
+            {
+                if (changed)
+                    stepCoefs (pairStep[b], pairTarget[b], pairs[b], inv, neon);
+                else
+                    clearCoefs (pairStep[b]);
+            }
             if (distToggle)
                 wetPair = wetTarget, distDrive = distDriveTarget, distPost = distPostTarget;
-            wetStep = (gainsDirty && ! distToggle) ? (wetTarget - wetPair) * inv : Pair { 0.0f, 0.0f };
-            dryStep = gainsDirty ? (dryTarget - dryPair) * inv : Pair { 0.0f, 0.0f };
-            distDriveStep = (distDirty && ! distToggle) ? (distDriveTarget - distDrive) * inv : Pair { 0.0f, 0.0f };
-            distPostStep = (distDirty && ! distToggle) ? (distPostTarget - distPost) * inv : Pair { 0.0f, 0.0f };
+            wetStep = (gainsDirty && ! distToggle) ? stepPair (wetTarget, wetPair, inv, neon) : Pair { 0.0f, 0.0f };
+            dryStep = gainsDirty ? stepPair (dryTarget, dryPair, inv, neon) : Pair { 0.0f, 0.0f };
+            distDriveStep = (distDirty && ! distToggle) ? stepPair (distDriveTarget, distDrive, inv, neon) : Pair { 0.0f, 0.0f };
+            distPostStep = (distDirty && ! distToggle) ? stepPair (distPostTarget, distPost, inv, neon) : Pair { 0.0f, 0.0f };
             ramping = true;
         }
         else
         {
             if (changed || doSnap) // settle() can interrupt a ramp before its last sample
                 for (int b = 0; b < bandsNow; ++b)
-                    pairs[b] = pairTarget[b];
+                    copyCoefs (pairs[b], pairTarget[b]);
             wetPair = wetTarget, dryPair = dryTarget;
             distDrive = distDriveTarget, distPost = distPostTarget;
             ramping = false;
@@ -1088,19 +1305,22 @@ private:
 
         // Drive and the gains: settled ones snap to their value (so 0 dB Drive is no saturator at all). A gain's
         // per-sample glide stalls a few 1e-5 short of its value, where its steps no longer move a float.
-        for (auto [now, to] : { std::pair<float*, float> { &mixNow, mixTarget }, { &outNow, outTarget }, { &driveNow, driveTarget }, { &compNow, compTarget } })
-            if (std::fabs (*now - to) <= 3e-4f * std::fabs (to) + 1e-6f)
-                *now = to;
+        const auto land = [] (float& now, float to) {
+            if (std::fabs (now - to) <= 3e-4f * std::fabs (to) + 1e-6f)
+                now = to;
+        };
+        land (mixNow, mixTarget), land (outNow, outTarget), land (driveNow, driveTarget), land (compNow, compTarget);
         driving = driveNow != 1.0f || driveTarget != 1.0f;
 
         // A filter that blew up (it should not): emptied.
-        for (int b = 0; b < bandsNow; ++b)
-            if (! std::isfinite (state[b].ic1[0] + state[b].ic1[1] + state[b].ic2[0] + state[b].ic2[1]))
-            {
-                for (auto& st : state)
-                    st = PairState {};
-                break;
-            }
+        if CORTEX_SELDOM (mayHaveBlown())
+            for (int b = 0; b < bandsNow; ++b)
+                if (! std::isfinite (state[b].ic1[0] + state[b].ic1[1] + state[b].ic2[0] + state[b].ic2[1]))
+                {
+                    for (auto& st : state)
+                        st = PairState {};
+                    break;
+                }
     }
 
     // A control step's frames, the bands' count fixed so the loop over them unrolls and their states stay in registers.
@@ -1225,5 +1445,272 @@ private:
         env = follow, mixNow = mixAt, outNow = outAt, driveNow = driveAt, compNow = compAt, switchGain = sw;
         distPeak[0] = bent[0], distPeak[1] = bent[1];
     }
+
+#if CORTEX_NEON32
+    // a > b and a >= b on both lanes, each lane all ones or none. Written as the instructions themselves: this
+    // compiler turns arm_neon.h's float compares into a scalar compare a lane (as it does a float vector's `<`).
+    __attribute__ ((always_inline)) static uint32x2_t above (float32x2_t a, float32x2_t b)
+    {
+        uint32x2_t lanes;
+        __asm__ ("vcgt.f32 %P0, %P1, %P2" : "=w" (lanes) : "w" (a), "w" (b));
+        return lanes;
+    }
+    __attribute__ ((always_inline)) static uint32x2_t atLeast (float32x2_t a, float32x2_t b)
+    {
+        uint32x2_t lanes;
+        __asm__ ("vcge.f32 %P0, %P1, %P2" : "=w" (lanes) : "w" (a), "w" (b));
+        return lanes;
+    }
+    // -a on both lanes: the sign bit turned (arm_neon.h's float negate comes out as scalar code too).
+    __attribute__ ((always_inline)) static float32x2_t flipped (float32x2_t a)
+    {
+        return vreinterpret_f32_u32 (veor_u32 (vreinterpret_u32_f32 (a), vdup_n_u32 (0x80000000u)));
+    }
+    __attribute__ ((always_inline)) static bool both (uint32x2_t lanes) { return vget_lane_u32 (vpmin_u32 (lanes, lanes), 0) == ~0u; }
+    // Whether a gain's glide has nothing left to do: at its value, so each frame's `at += (to - at) * smooth` adds a
+    // zero and leaves it. Only 0 and the ordinary numbers above it count: that sum turns -0 into 0, an infinity into
+    // not a number, and a number too small for a float's full precision into 0 (this thread flushes those). Told from
+    // the bits, as a compare on this thread would take such a small number for 0.
+    static bool rests (float at, float to)
+    {
+        uint32_t bits;
+        std::memcpy (&bits, &at, sizeof (bits));
+        return at == to && (bits == 0 || (bits >= 0x00800000u && bits <= 0x7f7fffffu));
+    }
+
+    // saturateBandPair in NEON: the same compares and selects on both lanes, the one division a lane at a time (NEON
+    // has none).
+    __attribute__ ((always_inline)) static float32x2_t saturateBandNeon (float32x2_t u)
+    {
+        const float32x2_t one = vdup_n_f32 (1.0f);
+        if (both (atLeast (one, vabs_f32 (u))))
+            return u;
+        const float32x2_t zero = vdup_n_f32 (0.0f), cap = vdup_n_f32 (1e15f);
+        const uint32x2_t negative = above (zero, u);
+        const float32x2_t a = vbsl_f32 (negative, flipped (u), u);
+        const float32x2_t ac = vbsl_f32 (above (cap, a), a, cap);
+        const float32x2_t over = vsub_f32 (ac, one);
+        const float32x2_t e = vbsl_f32 (above (over, zero), over, zero);
+        const float32x2_t under = vadd_f32 (one, e);
+        const float32x2_t share = { vget_lane_f32 (e, 0) / vget_lane_f32 (under, 0), vget_lane_f32 (e, 1) / vget_lane_f32 (under, 1) };
+        const float32x2_t mag = vbsl_f32 (above (a, one), vadd_f32 (one, share), a);
+        return vbsl_f32 (negative, flipped (mag), mag);
+    }
+
+    // One band over a control step's frames: morph.h's runBandStep on both lanes (left and right in turn in `from`
+    // and `to`, which may be one buffer), the coefficients stepped before each frame when they ramp, the distortion
+    // after it when the band has one. The band's coefficients and state stay in registers for the step.
+    template <bool ramp, bool bend, bool meter>
+    __attribute__ ((always_inline)) void runBandNeon (int b, const float* from, float* to, uint32_t n, float32x2_t& bent)
+    {
+        float* const coefs = reinterpret_cast<float*> (&pairs[b]);
+        float* const held = reinterpret_cast<float*> (&state[b]);
+        float32x4_t a12 = vld1q_f32 (coefs), a3m0 = vld1q_f32 (coefs + 4), m12 = vld1q_f32 (coefs + 8); // a1 a2, a3 m0, m1 m2
+        float32x4_t d12 = a12, d3m0 = a3m0, dm12 = m12;
+        if constexpr (ramp)
+        {
+            const float* const steps = reinterpret_cast<const float*> (&pairStep[b]);
+            d12 = vld1q_f32 (steps), d3m0 = vld1q_f32 (steps + 4), dm12 = vld1q_f32 (steps + 8);
+        }
+        float32x2_t ic1 = vld1_f32 (held), ic2 = vld1_f32 (held + 2);
+        [[maybe_unused]] const float32x2_t sIn = (float32x2_t) distSatIn, sOut = (float32x2_t) distSatOut, dOn = (float32x2_t) distOn;
+        [[maybe_unused]] const uint32x2_t bends = above (dOn, vdup_n_f32 (0.5f));
+        const float* const end = from + 2 * n;
+        do
+        {
+            if constexpr (ramp)
+                a12 = vaddq_f32 (a12, d12), a3m0 = vaddq_f32 (a3m0, d3m0), m12 = vaddq_f32 (m12, dm12);
+            const float32x2_t a1 = vget_low_f32 (a12), a2 = vget_high_f32 (a12), a3 = vget_low_f32 (a3m0);
+            const float32x2_t m0 = vget_high_f32 (a3m0), m1 = vget_low_f32 (m12), m2 = vget_high_f32 (m12);
+            const float32x2_t x = vld1_f32 (from);
+            from += 2;
+            // VMLA here is a product rounded, then a sum rounded (the A9 has no fused one): runBandStep's own steps.
+            const float32x2_t v3 = vsub_f32 (x, ic2);
+            const float32x2_t v1 = vmla_f32 (vmul_f32 (a1, ic1), a2, v3);
+            const float32x2_t v2 = vmla_f32 (vmla_f32 (ic2, a2, ic1), a3, v3);
+            ic1 = vsub_f32 (vadd_f32 (v1, v1), ic1); // 2 v1 - ic1: twice a float is exact
+            ic2 = vsub_f32 (vadd_f32 (v2, v2), ic2);
+            float32x2_t y = vmla_f32 (vmla_f32 (vmul_f32 (m0, x), m1, v1), m2, v2);
+            if constexpr (bend)
+            {
+                const float32x2_t u = vmul_f32 (y, sIn);
+                if constexpr (meter)
+                {
+                    const float32x2_t a = vbsl_f32 (above (vdup_n_f32 (0.0f), u), flipped (u), u), bentBy = vmul_f32 (a, dOn);
+                    bent = vbsl_f32 (above (bentBy, bent), bentBy, bent);
+                }
+                y = vbsl_f32 (bends, vmul_f32 (saturateBandNeon (u), sOut), y);
+            }
+            vst1_f32 (to, y);
+            to += 2;
+        } while (from != end);
+        vst1_f32 (held, ic1), vst1_f32 (held + 2, ic2);
+        if constexpr (ramp)
+            vst1q_f32 (coefs, a12), vst1q_f32 (coefs + 4, a3m0), vst1q_f32 (coefs + 8, m12);
+    }
+
+    // After the bands, a control step's frames: the distortion's level, the filter's fade, its level and its dry
+    // share, Mix, Output and the limit. `through` is what came through the bands, `fed` what the filter was given,
+    // `raw` the input, each left and right in turn. Mix and Output run as both lanes of a register holding the one
+    // value, which is the scalar's. `moving`: a ramp, a fade or a gain's glide is under way; else every frame of the
+    // step has the same gains, worked out once (the fade's clamp and curve give the same again when nothing is
+    // added to it).
+    template <bool dist, bool moving>
+    __attribute__ ((always_inline)) void mixOutNeon (const float* through, const float* fed, const float* raw, float* outL, float* outR, uint32_t n)
+    {
+        float32x2_t wet = (float32x2_t) wetPair, dryGain = (float32x2_t) dryPair;
+        [[maybe_unused]] float32x2_t dp = (float32x2_t) distPost;
+        const float32x2_t one = vdup_n_f32 (1.0f);
+        float32x2_t mixAt = vdup_n_f32 (mixNow), outAt = vdup_n_f32 (outNow), dryMix = vsub_f32 (one, mixAt);
+        const float switchBy = (float) switchDir * switchStep;
+        float sw = switchGain;
+        if constexpr (! moving)
+            sw = std::clamp (sw + switchBy, 0.0f, 1.0f);
+        float32x2_t swCurve = vdup_n_f32 (sw * sw * (3.0f - 2.0f * sw));
+        [[maybe_unused]] const float32x2_t dWet = (float32x2_t) wetStep, dDry = (float32x2_t) dryStep, ddp = (float32x2_t) distPostStep;
+        [[maybe_unused]] const float32x2_t smooth = vdup_n_f32 (smoothCoef), mixTo = vdup_n_f32 (mixTarget), outTo = vdup_n_f32 (outTarget);
+        [[maybe_unused]] const bool ramp = ramping, fading = ! (switchBy == 0.0f);
+        const float* const end = through + 2 * n;
+        do
+        {
+            if constexpr (moving)
+            {
+                if (ramp)
+                {
+                    wet = vadd_f32 (wet, dWet), dryGain = vadd_f32 (dryGain, dDry);
+                    if constexpr (dist)
+                        dp = vadd_f32 (dp, ddp);
+                }
+                mixAt = vadd_f32 (mixAt, vmul_f32 (vsub_f32 (mixTo, mixAt), smooth));
+                outAt = vadd_f32 (outAt, vmul_f32 (vsub_f32 (outTo, outAt), smooth));
+                dryMix = vsub_f32 (one, mixAt);
+                if (fading)
+                {
+                    sw = std::clamp (sw + switchBy, 0.0f, 1.0f);
+                    swCurve = vdup_n_f32 (sw * sw * (3.0f - 2.0f * sw));
+                }
+            }
+            float32x2_t y = vld1_f32 (through);
+            through += 2;
+            if constexpr (dist)
+                y = vmul_f32 (y, dp);
+            y = vmul_f32 (vadd_f32 (vmul_f32 (wet, y), vmul_f32 (dryGain, vld1_f32 (fed))), swCurve);
+            fed += 2;
+            const float32x2_t x = vld1_f32 (raw);
+            raw += 2;
+            const float32x2_t o = vmul_f32 (vadd_f32 (vmul_f32 (x, dryMix), vmul_f32 (y, mixAt)), outAt);
+            if (both (atLeast (one, vabs_f32 (o)))) // under full scale on both sides: as it is (limit()'s first line)
+                vst1_lane_f32 (outL, o, 0), vst1_lane_f32 (outR, o, 1);
+            else
+                *outL = limit (vget_lane_f32 (o, 0)), *outR = limit (vget_lane_f32 (o, 1));
+            ++outL, ++outR;
+        } while (through != end);
+        if constexpr (moving)
+        {
+            if (ramp)
+            {
+                wetPair = (Pair) wet, dryPair = (Pair) dryGain;
+                if constexpr (dist)
+                    distPost = (Pair) dp;
+            }
+            mixNow = vget_lane_f32 (mixAt, 0), outNow = vget_lane_f32 (outAt, 0);
+        }
+        switchGain = sw;
+    }
+
+    // A control step's frames as runFrames makes them, in NEON: every sum and product runFrames has, on both sides at
+    // once, in runFrames' order within a frame. The work is laid out a band at a time over the step's frames rather
+    // than a frame at a time over the bands (a band's frame needs only the band before it at that frame, and itself
+    // the frame before), so a band's coefficients and state are read and written where they live, with no copy on the
+    // stack, and one loop serves every count of bands. The step's input is taken whole before any of its output is
+    // written, so the output may be the input. (One thing NEON does not keep: where the scalar code carries a broken
+    // input's not-a-number on with its sign and payload, NEON makes the plain one. Such a number can sit only in a
+    // band's state, until the next control step empties the filter; the limit lets none out.)
+    void runStep (const float* inL, const float* inR, float* outL, float* outR, uint32_t n)
+    {
+        const int bands = bandsNow;
+        const bool ramp = ramping, dist = distorting && bands > 0; // no bands: no distortion (runBandsRamped's default)
+        alignas (16) float fed[2 * controlFrames];     // what the filter is given (the input after Drive), left and right in turn
+        alignas (16) float through[2 * controlFrames]; // what has come through the bands so far
+        alignas (16) float taken[2 * controlFrames];   // the input itself, when Drive makes `fed` something else
+        const float* raw = fed;
+
+        // Before the bands: the envelope (it follows the louder side) and Drive.
+        {
+            const float eg = envGainNow, attack = attackCoef, release = releaseCoef;
+            float follow = env;
+            if (! driving)
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    const float xl = inL[i], xr = inR[i];
+                    const float level = std::max (std::fabs (xl), std::fabs (xr)) * eg;
+                    follow += (level > follow ? attack : release) * (level - follow);
+                    fed[2 * i] = xl, fed[2 * i + 1] = xr;
+                }
+            else
+            {
+                const float smooth = smoothCoef, driveTo = driveTarget, compTo = compTarget;
+                const bool glides = ! (rests (driveNow, driveTo) && rests (compNow, compTo));
+                float driveAt = driveNow, compAt = compNow;
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    const float xl = inL[i], xr = inR[i];
+                    const float level = std::max (std::fabs (xl), std::fabs (xr)) * eg;
+                    follow += (level > follow ? attack : release) * (level - follow);
+                    if (glides)
+                    {
+                        driveAt += (driveTo - driveAt) * smooth;
+                        compAt += (compTo - compAt) * smooth;
+                    }
+                    const float amount = std::min (driveAt - 1.0f, 1.0f);
+                    taken[2 * i] = xl, taken[2 * i + 1] = xr;
+                    fed[2 * i] = xl + amount * (saturate (xl * driveAt) * compAt - xl);
+                    fed[2 * i + 1] = xr + amount * (saturate (xr * driveAt) * compAt - xr);
+                }
+                driveNow = driveAt, compNow = compAt;
+                raw = taken;
+            }
+            env = follow;
+        }
+        const float* from = fed;
+        if (dist) // the distortion's drive into the first band
+        {
+            float32x2_t dd = (float32x2_t) distDrive;
+            const float32x2_t ddd = (float32x2_t) distDriveStep;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                if (ramp)
+                    dd = vadd_f32 (dd, ddd);
+                vst1_f32 (through + 2 * i, vmul_f32 (vld1_f32 (fed + 2 * i), dd));
+            }
+            if (ramp)
+                distDrive = (Pair) dd;
+            from = through;
+        }
+
+        // The bands, each through the distortion when it is on (a low pass that ends the chain is left clean).
+        float32x2_t bent = { distPeak[0], distPeak[1] };
+        for (int b = 0; b < bands; ++b)
+        {
+            if (! dist || (b + 1 == bands && tailLpNow))
+                ramp ? runBandNeon<true, false, false> (b, from, through, n, bent) : runBandNeon<false, false, false> (b, from, through, n, bent);
+            else if (bendOn)
+                ramp ? runBandNeon<true, true, true> (b, from, through, n, bent) : runBandNeon<false, true, true> (b, from, through, n, bent);
+            else
+                ramp ? runBandNeon<true, true, false> (b, from, through, n, bent) : runBandNeon<false, true, false> (b, from, through, n, bent);
+            from = through;
+        }
+        distPeak[0] = vget_lane_f32 (bent, 0), distPeak[1] = vget_lane_f32 (bent, 1);
+
+        float unheard[controlFrames]; // one side out: the other is worked out all the same
+        if (outR == nullptr)
+            outR = unheard;
+        const bool moving = ramp || ! ((float) switchDir * switchStep == 0.0f) || ! rests (mixNow, mixTarget) || ! rests (outNow, outTarget);
+        if (dist)
+            moving ? mixOutNeon<true, true> (from, fed, raw, outL, outR, n) : mixOutNeon<true, false> (from, fed, raw, outL, outR, n);
+        else
+            moving ? mixOutNeon<false, true> (from, fed, raw, outL, outR, n) : mixOutNeon<false, false> (from, fed, raw, outL, outR, n);
+    }
+#endif
 };
 } // namespace cortex

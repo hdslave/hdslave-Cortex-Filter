@@ -168,6 +168,11 @@ there. What changes for a project that was there before:
 - a project saved by 0.4.0 that uses the new cubes, opened in an earlier version, plays Chord Bank in their place, and
   keeps that if it is saved there.
 
+The SP-16 editor's background is darker. The desktop build's copy, which stood at 0.3.4 with 0.3.10's load fixes, is the
+same 0.4.0 now: the new cubes, the sleep and speed work since, and a host that loads a state is told that its values
+moved. On this Mac it gives the 129 older scenarios the same output, to the bit, as the copy before it; its host and
+load tests pass on macOS, and its Windows build has not been run.
+
 The new cubes cost what the cubes there were cost: Peak Sweep is one band, Low To High and Band Stop two, Steep Wall
 six, Octave Bank and Speaker Box seven, as the costliest of the first sixteen. For what was there, a block of
 `tools/bench.sh`'s eight cases takes 2 to 64 instructions more than 0.3.10's on the MPC (worst 129,105 against

@@ -12,6 +12,7 @@
 //   load_test
 #include <clap/clap.h>
 #include "melodee_screen.h"
+#include "filters.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -300,7 +301,7 @@ void testBlockInsidePageEdit()
         };
         CHECK (a.input (MELODEE_SCREEN_PUSH, 0));
         loadPoint = nullptr;
-        CHECK (a.value ("Filter") == 33.0 && a.value ("Freq Offset") == -30.0); // the first empty one: after the factory's 32
+        CHECK (a.value ("Filter") == cortex::factoryFilterCount + 1.0 && a.value ("Freq Offset") == -30.0); // the first empty one: after the factory's
         if (where == -1)
             a.block (heard);
         for (int i = 0; i < 24; ++i)

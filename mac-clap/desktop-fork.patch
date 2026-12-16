@@ -3,15 +3,15 @@
 # sync-from-mpc.sh copies ../src over src/ and applies this, so it must apply to the MPC sources cleanly.
 --- a/src/screen.h
 +++ b/src/screen.h
-@@ -140,6 +140,7 @@
+@@ -145,6 +145,7 @@
  
  class Screen final : public hdui::Page
  {
 +    friend struct TilesAccess;
+     friend struct sp16::Editor;
  public:
      // The page's own buttons on FILTER (not parameters).
-     static constexpr uint32_t copyButton = 1000, restoreButton = 1001;
-@@ -198,6 +199,11 @@
+@@ -318,6 +319,11 @@
      // The audio thread's news and the animation's step, before each paint.
      void update (uint64_t nowMs)
      {
@@ -20,10 +20,10 @@
 +            relabel();
 +            return;
 +        }
-         const uint32_t blocks = feed.blocks.load (std::memory_order_acquire);
+         const uint32_t blocks = activityBlocks();
          if (blocks != seenBlocks)
              seenBlocks = blocks, lastBlockMs = nowMs, heard = true;
-@@ -1045,7 +1051,7 @@
+@@ -1180,7 +1186,7 @@
          if (q == 0)
          {
              const char* a = "SEQUENCER OFF";
@@ -34,8 +34,8 @@
              return;
 --- a/src/cortex.cpp
 +++ b/src/cortex.cpp
-@@ -888,9 +888,20 @@
- 
+@@ -1585,11 +1585,22 @@
+ const sixteen_plugin_screen_v1_t spExtension { nullptr, spV1Close, spDraw, spTouch, spTurn, spPush, spKnobs };
  const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls };
  
 +} // namespace
@@ -50,11 +50,13 @@
 +
  const void* pluginExtension (const clap_plugin*, const char* id)
  {
+     if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &spV2Extension;
+     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &spExtension;
      if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
 +    if (std::strcmp (id, CLAP_EXT_HDSLAVE_TILES) == 0) return &tilesExtension;
      if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
-     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;
-     if (std::strcmp (id, CLAP_EXT_AUDIO_PORTS) == 0) return &audioExtension;
+     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0)
+         return &remoteControlsExtension;
 --- a/src/ui/page.h
 +++ b/src/ui/page.h
 @@ -187,6 +187,7 @@
@@ -132,14 +134,12 @@
 +                drawBar (r, 157, y + rh / 2, 26, v, at ? hi : c.muted, c.rule);
              else
 -                r.frame (158, y + 2, 24, 9, at ? hi : c.rule);
--        }
--        if (g.count > rows) // where the list is
--        {
--            const int h = bodyH * rows / g.count, y = bodyY + (bodyH - h) * top / std::max (1, g.count - rows);
 +                r.frame (158, y + 1, 24, rh - 2, at ? hi : c.rule);
-+        }
+         }
+-        if (g.count > rows) // where the list is
 +        if (g.count > visRows) // where the list is
-+        {
+         {
+-            const int h = bodyH * rows / g.count, y = bodyY + (bodyH - h) * top / std::max (1, g.count - rows);
 +            const int h = pH * visRows / g.count, y = bodyY + (pH - h) * top / std::max (1, g.count - visRows);
              r.box (listW + 1, y, 1, h, c.rule);
          }

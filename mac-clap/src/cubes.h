@@ -41,6 +41,10 @@ struct CubeSpec
 {
     const char* name;
     Frame corner[8]; // corner x + 2y + 4z: x Morph, y Freq, z Transform, each 0 or 1
+    // Emphasis leaves its bands' Qs as they are. For a cube whose edges are sets of sections that only make their
+    // shape together (Steep Wall): sharpened together they would ring by tens of dB, at an edge parked at the end of
+    // the band too.
+    bool fixedQ = false;
 };
 
 // --- Bands ------------------------------------------------------------------------------------------------------
@@ -144,6 +148,39 @@ constexpr float phaserWide[6] = { 1.0f, 2.2f, 4.8f, 10.6f, 23.0f, 51.0f };
 
 constexpr float wide = 1.0f / 32.0f, tall = 16.0f; // a sweep's ends: 1 kHz from about 31 Hz to 16 kHz
 
+// A wall: Butterworth high pass sections at `hp`, then low pass ones at `lp`. Two sections each side for 24 dB an
+// octave, three for 36 (`steep`): the third is at rest otherwise, and comes first of its three so the last band is a
+// low pass at every corner (the distortion saturates before it).
+constexpr Frame wall (float lp, float hp, bool steep)
+{
+    Frame f = frame();
+    f.band[0] = steep ? highpass (hp, 0.707f) : flat (hp);
+    f.band[1] = highpass (hp, steep ? 0.5176f : 0.5412f);
+    f.band[2] = highpass (hp, steep ? 1.9319f : 1.3066f);
+    f.band[3] = steep ? lowpass (lp, 0.707f) : flat (lp);
+    f.band[4] = lowpass (lp, steep ? 0.5176f : 0.5412f);
+    f.band[5] = lowpass (lp, steep ? 1.9319f : 1.3066f);
+    return f;
+}
+// Morph slides a wall's two edges together: at 0 the low pass stands at the crossover and the high pass far below
+// the audio band, at 1 the high pass stands at the crossover and the low pass far above. Their far ends are set so
+// that halfway the edges are at `wallBottom` and `wallTop` whatever the crossover: the middle of Morph is open.
+constexpr float wallBottom = 20.0f, wallTop = 32000.0f;
+constexpr Frame lowSide (float crossover, bool steep) { return wall (crossover, wallBottom * wallBottom / crossover, steep); }
+constexpr Frame highSide (float crossover, bool steep) { return wall (wallTop * wallTop / crossover, crossover, steep); }
+
+// Seven peaks an octave apart from `hz`, with the levels in `db`.
+constexpr Frame octaves (float hz, float q, const float (&db)[7], float gainDb)
+{
+    Frame f = frame();
+    float at = hz;
+    for (int i = 0; i < 7; ++i, at *= 2.0f)
+        f.band[i] = peak (at, q, db[i]);
+    return withGain (f, gainDb);
+}
+constexpr float bankLow[7] = { 7, 5, 3, 1, -1, -3, -5 }, bankHigh[7] = { -5, -3, -1, 1, 3, 5, 7 };
+constexpr float ringLow[7] = { 18, 16, 13, 10, 6, 3, 0 }, ringHigh[7] = { 0, 3, 6, 10, 13, 16, 18 };
+
 // --- The cubes --------------------------------------------------------------------------------------------------
 inline constexpr CubeSpec cubeSpecs[] = {
     // 0. A low pass morphing to a band pass (Morph); Transform from a gentle 2-pole to a resonant 4-pole; Freq the
@@ -224,6 +261,40 @@ inline constexpr CubeSpec cubeSpecs[] = {
     // 15. Resonators tuned to a chord: major to minor (Morph); Transform rings longer; Freq the root, 55 to 440 Hz.
     shifted ("Chord Bank", resonators (110, majorChord6, 5.0f, 12.0f, 14.0f, -14.5f), resonators (110, minorChord6, 5.0f, 12.0f, 14.0f, -14.5f),
              resonators (110, majorChord6, 5.0f, 30.0f, 18.0f, -12.0f), resonators (110, minorChord6, 5.0f, 30.0f, 18.0f, -12.0f), 0.5f, 4.0f),
+    // 16. A low pass to a high pass (Morph) on one band: halfway the two make a notch at the cutoff, 6 dB down, as
+    // a multimode filter's sweep does. Transform adds a resonant peak at the cutoff; Freq the cutoff.
+    shifted ("Low To High", frame (lowpass (1000, 0.707f), flat (1000)), frame (highpass (1000, 0.707f), flat (1000)),
+             withGain (frame (lowpass (1000, 0.707f), peak (1000, 4.5f, 12.0f)), -2.0f),
+             withGain (frame (highpass (1000, 0.707f), peak (1000, 4.5f, 12.0f)), -2.0f), wide, tall),
+    // 17. A band cut out: two wide notches side by side closing to one narrow notch (Morph); Transform moves the two
+    // two octaves apart, a band left between them; Freq moves the cut, 62 Hz to 8 kHz.
+    shifted ("Band Stop", frame (notch (700, 0.6f), notch (1430, 0.6f)), frame (notch (1000, 8.0f), notch (1000, 8.0f)),
+             frame (notch (500, 0.9f), notch (2000, 0.9f)), frame (notch (500, 8.0f), notch (2000, 8.0f)), 1.0f / 16.0f, 8.0f),
+    // 18. Steep edges for cutting a band out whole: only the lows, to everything, to only the highs (Morph: see
+    // lowSide); Transform from 24 to 36 dB an octave; Freq the crossover, 100 Hz to 6.4 kHz. Emphasis leaves it be.
+    { "Steep Wall", { lowSide (100, false), highSide (100, false), lowSide (6400, false), highSide (6400, false),
+                      lowSide (100, true), highSide (100, true), lowSide (6400, true), highSide (6400, true) }, true },
+    // 19. One band of an equaliser: a boost to a cut (Morph: flat halfway), wide to narrow (Transform); Freq its
+    // place, about 31 Hz to 16 kHz.
+    shifted ("Peak Sweep", withGain (frame (peak (1000, 0.9f, 12.0f)), -2.5f), frame (peak (1000, 0.9f, -12.0f)),
+             withGain (frame (peak (1000, 8.0f, 16.0f)), -1.0f), frame (peak (1000, 8.0f, -16.0f)), wide, tall),
+    // 20. A bank of filters an octave apart: Morph leans it from the low bands to the high ones, Transform turns its
+    // broad bands into ringing ones; Freq shifts the bank an octave either way (125 Hz to 8 kHz at the middle).
+    shifted ("Octave Bank", octaves (125, 1.4f, bankLow, -3.0f), octaves (125, 1.4f, bankHigh, -3.0f),
+             octaves (125, 9.0f, ringLow, -9.0f), octaves (125, 9.0f, ringHigh, -9.0f), 0.5f, 2.0f),
+    // 21. A loudspeaker in its box: a small speaker to a large cabinet (Morph: its low resonance, its middle's honk
+    // turning to a scoop, its top's roll-off); Transform from a dull, far sound to a bright one close to the cone,
+    // with its break-up dip; Freq scales the whole box.
+    shifted ("Speaker Box",
+             withGain (frame (highpass (260, 1.0f), peak (420, 1.6f, 3.0f), peak (1100, 1.3f, 6.0f), peak (2300, 1.8f, 2.0f), peak (3400, 3.0f, -3.0f),
+                              lowpass (3300, 0.8f), lowpass (4200, 0.7f)), -2.5f),
+             withGain (frame (highpass (70, 1.1f), peak (115, 1.5f, 4.0f), peak (420, 0.9f, -4.0f), peak (2400, 1.4f, 3.0f), peak (3800, 3.0f, -4.0f),
+                              lowpass (3600, 0.8f), lowpass (4800, 0.7f)), -2.0f),
+             withGain (frame (highpass (260, 1.4f), peak (420, 2.2f, 4.0f), peak (1100, 2.0f, 8.0f), peak (2900, 2.5f, 9.0f), peak (4600, 5.0f, -8.0f),
+                              lowpass (5200, 1.1f), lowpass (6500, 0.7f)), -5.5f),
+             withGain (frame (highpass (70, 1.6f), peak (115, 2.2f, 6.0f), peak (420, 0.9f, -6.0f), peak (2800, 2.0f, 9.0f), peak (4700, 5.0f, -9.0f),
+                              lowpass (5600, 1.2f), lowpass (7000, 0.7f)), -6.0f),
+             0.6f, 1.7f),
 };
 constexpr int cubeCount = (int) (sizeof (cubeSpecs) / sizeof (cubeSpecs[0]));
 
@@ -231,6 +302,7 @@ constexpr int cubeCount = (int) (sizeof (cubeSpecs) / sizeof (cubeSpecs[0]));
 inline constexpr const char* cubeNames[] = {
     "Low To Band", "High To Band", "Vowels A E O U", "Vowels I U E A", "Phase Drift", "Harmonic Comb", "Wah Talk",
     "Bell Tower", "Radio Tuner", "Acid Twins", "Hollow Tube", "Swirl", "Metal Plate", "Tilt Air", "Sub Thump", "Chord Bank",
+    "Low To High", "Band Stop", "Steep Wall", "Peak Sweep", "Octave Bank", "Speaker Box",
 };
 static_assert (sizeof (cubeNames) / sizeof (cubeNames[0]) == cubeCount, "a name a cube");
 constexpr bool namesMatch()
