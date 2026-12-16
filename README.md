@@ -195,7 +195,7 @@ In DriftOS 0.0.4-alpha and later, tap **+ ADD** in TRACK MENU’s Device Rack, c
 
 The Linux desktop test build is `build/CortexFilter.clap` from `./build.sh`. With the freesp16 ARM toolchain, `make sp16` produces `build/sp16/CortexFilter.clap` for the SP-16 Plugins directory. Both use the same CLAP ID and project state. The editor uses Barlow on its touch controls, licensed under the SIL Open Font License in `licenses/OFL-barlow.txt`.
 
-The download is `hdslave-Cortex-Filter-freesp16-0.3.10.zip` in [release 0.3.10](https://github.com/hdslave/hdslave-Cortex-Filter/releases/tag/v0.3.10). Unzip it at the root of the USB stick the app starts from: `CortexFilter.clap` then sits in `Plugins/`, the plug-in folder every app on the stick shares (builds made before 2026-11-28 read `freesp16-data/freesp16/Plugins/` instead). The object is ARMv7-A, softfp, glibc 2.13, and it needs only `libm` and `libc`. It implements `sp16plugins` 0.2 (`org.sixteen.screen/2` with dirty rectangles and `clap.remote-controls`, keeping `org.sixteen.screen/1` for v1 hosts). The host tests, the editor's included, pass on it under qemu-arm as a Cortex-A9 (`make sp16-test` in freesp16's toolchain image `sp16-toolchain:gcc11-egl`), its sound is held to the bit there by `tests/fingerprint-sp16.txt` (`make sp16-fingerprint`), and `sp16plugins-check --unit` passes with 0 failures and 0 warnings. It has not been run on a unit yet.
+The download is `hdslave-Cortex-Filter-freesp16-0.4.0.zip` in [release 0.4.0](https://github.com/hdslave/hdslave-Cortex-Filter/releases/tag/v0.4.0). Unzip it at the root of the USB stick the app starts from: `CortexFilter.clap` then sits in `Plugins/`, the plug-in folder every app on the stick shares (builds made before 2026-11-28 read `freesp16-data/freesp16/Plugins/` instead). The object is ARMv7-A, softfp, glibc 2.13, and it needs only `libm` and `libc`. It implements `sp16plugins` 0.2 (`org.sixteen.screen/2` with dirty rectangles and `clap.remote-controls`, keeping `org.sixteen.screen/1` for v1 hosts). The host tests, the editor's included, pass on it under qemu-arm as a Cortex-A9 (`make sp16-test` in freesp16's toolchain image `sp16-toolchain:gcc11-egl`), its sound is held to the bit there by `tests/fingerprint-sp16.txt` (`make sp16-fingerprint`), and `sp16plugins-check --unit` passes with 0 failures and 0 warnings. It has not been run on a unit yet.
 
 The 0.3.8 source build keeps clocked filter sequences running through quiet passages so the selected filter and fade are ready as soon as input returns.
 
@@ -203,11 +203,13 @@ In 0.3.9 the editor draws its text, wordmark and cube at their own size for host
 
 In 0.3.10 the editor's plot, text and meters are laid out on the panel's own pixels and a paint takes fewer instructions; the sound takes 30% to 75% fewer instructions a callback and gives the same samples; and a state or preset that loads while the effect runs is taken whole ([Cost](#cost)).
 
+In 0.4.0 the bank has six more cubes and twelve more factory filters, F33 – F44 ([Cubes](#cubes)), and the editor's background is darker.
+
 To create a stick ZIP after building, use a local [sp16plugins checkout](https://github.com/hdslave/sp16plugins).
 The ZIP contains `Plugins/CortexFilter.clap` and `PluginDocs/hdslave Cortex Filter-docs/`.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/sp16/CortexFilter.clap build/hdslave-Cortex-Filter-freesp16-0.3.10.zip
+tools/package-sp16.sh /path/to/sp16plugins build/sp16/CortexFilter.clap build/hdslave-Cortex-Filter-freesp16-0.4.0.zip
 ```
 
 ## Signal flow
