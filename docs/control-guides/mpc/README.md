@@ -2,7 +2,7 @@
 
 Move through a filter cube, sequence stored filters and route an LFO or the input envelope to its axes.
 
-Interface version **0.3.9**. Use Minus or Plus to change groups. Turn the wheel to select a row and push to edit or execute its action.
+Interface version **0.4.0**. Use Minus or Plus to change groups. Turn the wheel to select a row and push to edit or execute its action.
 
 [![Cortex Filter on MPC Sample with labeled controls](overview.webp)](overview.webp)
 

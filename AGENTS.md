@@ -72,6 +72,15 @@ hdslaveOS-SP16 until 2026-12-08).
   running sequence and a drag; `testSp16Plot` in `tests/engine.cpp` holds the plot's rows and what is painted from
   them to the exact response.
 
+## The documentation's pictures
+
+`tools/docs-pictures.sh` draws the README's two SP-16 animations and both annotated control guides from the plug-in as
+it is. Run it, look at what it made, and commit the result with any change to a page's look, its controls or the
+version: a guide says which version it shows. The guides' words live in their README tables and are read from there
+into the pictures, so edit them only there. A new parameter or bank needs its table row, and its picture in
+`tools/docs-pictures/pages.cpp` and `sheets.py` (which stops when the two lists differ). The pictures of the MPC page
+and the desktop panel in motion are screen captures, made by hand.
+
 ## The SP-16's sound
 
 The unit's object is ARMv7 with NEON. Its sound is held to the bit like the MPC's, by `tests/fingerprint-sp16.txt`
