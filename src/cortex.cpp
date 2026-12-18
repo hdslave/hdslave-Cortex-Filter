@@ -149,12 +149,21 @@ void invalidatePage (Plugin& p)
 }
 
 // The values and gestures the screen's page set, told to the host (so its own copy, its automation and its knobs follow).
+void askToReport (Plugin& p)
+{
+    if (p.active && p.host->request_process != nullptr)
+        p.host->request_process (p.host);
+    else if (! p.active && p.hostParams != nullptr && p.hostParams->request_flush != nullptr)
+        p.hostParams->request_flush (p.host);
+}
+
 void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
 {
     if (out == nullptr)
         return;
     uint32_t head = p.screenQueueHead.load (std::memory_order_relaxed);
     const uint32_t tail = p.screenQueueTail.load (std::memory_order_acquire);
+    bool refused = false;
     while (head != tail)
     {
         const auto& ev = p.screenQueue[head & Plugin::screenQueueMask];
@@ -178,13 +187,19 @@ void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
             ok = out->try_push (out, &e.header);
         }
         if (! ok)
+        {
+            refused = true; // the rest waits, in order
             break;
+        }
         ++head;
     }
     p.screenQueueHead.store (head, std::memory_order_release);
 
     if (p.outgoing.load (std::memory_order_relaxed) == 0)
+    {
+        if (refused) askToReport (p);
         return;
+    }
     uint64_t rows = p.outgoing.exchange (0, std::memory_order_acquire);
     for (uint32_t i = 0; rows != 0; ++i, rows >>= 1)
     {
@@ -196,8 +211,9 @@ void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
         e.note_id = e.port_index = e.channel = e.key = -1;
         e.value = p.values[i].load (std::memory_order_relaxed);
         if (! out->try_push (out, &e.header))
-            p.outgoing.fetch_or (1ull << i, std::memory_order_relaxed); // again next time
+            p.outgoing.fetch_or (1ull << i, std::memory_order_relaxed), refused = true; // again next time
     }
+    if (refused) askToReport (p);
 }
 
 // Parameters --------------------------------------------------------------------------------------------------
@@ -845,7 +861,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     [[maybe_unused]] const bool asNeon = threadRoundsAsNeon();
     p.engine.roundsAsNeon (asNeon);
     const uint32_t frames = process->frames_count;
-    if (process->audio_outputs_count < 1 || process->audio_outputs[0].channel_count < 1 || process->audio_outputs[0].data32 == nullptr
+    if (process->audio_outputs_count < 1 || process->audio_outputs == nullptr || process->audio_outputs[0].channel_count < 1 || process->audio_outputs[0].data32 == nullptr
         || process->audio_outputs[0].data32[0] == nullptr
         || (process->audio_outputs[0].channel_count > 1 && process->audio_outputs[0].data32[1] == nullptr))
         return CLAP_PROCESS_ERROR;
@@ -967,6 +983,9 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     p.askedRun = false;
 
     uint32_t next = 0;
+    // Pending page reports go out before this block's own host values, so a stale panel value can never be
+    // told after (and win over) the host's newer same-block value for that parameter.
+    tellHost (p, process->out_events, 0);
     for (; next < count && in->get (in, next)->time == 0; ++next)
         handle (p, in->get (in, next));
     if (p.commands.waiting())
@@ -1032,7 +1051,6 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     }
     for (; next < count; ++next) // events stamped past the block (a host's mistake): applied at its end
         handle (p, in->get (in, next));
-    tellHost (p, process->out_events, 0);
     if (steady >= 0) // and after it, as the host's heardPeak(): restarted at sound in the output, else on by the block
         p.quietFrames = overQuiet (left, frames) || overQuiet (right, frames) ? 0 : std::min<uint64_t> (p.quietFrames + frames, UINT64_MAX / 2);
 
