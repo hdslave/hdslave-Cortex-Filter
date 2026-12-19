@@ -165,3 +165,6 @@ filter-44-1 2725c2ce34ade5e3
 filter-44-2 96dde920f8502176
 filter-35-driven 4f223785a34f493d
 filter-36-driven c0952ea8e40bf302
+preset-warm-kick d23124cde3033ca9
+preset-warm-toms 19fd280bb9fdbb46
+preset-wire-hats 9caf90b10b1eabc2

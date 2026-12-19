@@ -86,6 +86,19 @@ constexpr PresetValue chordGlow[] = {
     { filter, 16.0f }, { morph, 0.0f }, { freq, 0.3f }, { transform, 0.5f }, { lfoSync, 2.0f }, { lfoShape, 1.0f },
     { lfoMorph, 1.0f }, { mix, 0.6f }, { output, 1.0f },
 };
+// Still filters for single drum tracks. Leave a little of the original attack in all three.
+constexpr PresetValue warmKick[] = {
+    { filter, 10.0f }, { morph, 0.505f }, { freq, 0.415f }, { transform, 0.048f }, { emphasis, -0.391f },
+    { mix, 0.976f }, { output, 5.5f },
+};
+constexpr PresetValue warmToms[] = {
+    { filter, 10.0f }, { morph, 0.531f }, { freq, 0.529f }, { transform, 0.043f }, { emphasis, -0.53f },
+    { mix, 0.985f }, { output, 7.2f },
+};
+constexpr PresetValue wireHats[] = {
+    { filter, 1.0f }, { morph, 0.694f }, { freq, 0.719f }, { transform, 0.017f }, { emphasis, 0.603f },
+    { mix, 0.984f }, { output, 6.0f },
+};
 } // namespace presetValues
 
 #define PRESET(name, key, list) Preset { name, key, presetValues::list, (uint32_t) (sizeof (presetValues::list) / sizeof (presetValues::list[0])) }
@@ -105,6 +118,9 @@ inline constexpr Preset presetTable[] = {
     PRESET ("Hit Steps", "hit-steps", hitSteps),
     PRESET ("Bar Gate", "bar-gate", barGate),
     PRESET ("Wander", "wander", wander),
+    PRESET ("Warm Kick", "warm-kick", warmKick),
+    PRESET ("Warm Toms", "warm-toms", warmToms),
+    PRESET ("Wire Hats", "wire-hats", wireHats),
 };
 #undef PRESET
 constexpr uint32_t presetCount = sizeof (presetTable) / sizeof (presetTable[0]);

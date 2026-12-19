@@ -345,6 +345,13 @@ std::vector<Scenario> scenarios()
                       { 90000, "Transform", 0.85 }, { 110000, "Emphasis", -0.7 }, { 125000, "Left Dist", -30 } };
         list.push_back (s);
     }
+    for (const char* preset : { "warm-kick", "warm-toms", "wire-hats" })
+    {
+        Scenario s;
+        s.name = std::string ("preset-") + preset;
+        s.preset = preset;
+        list.push_back (s);
+    }
     return list;
 }
 } // namespace

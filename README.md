@@ -1,5 +1,7 @@
 # hdslave Cortex Filter
 
+**Current release 0.4.2**. Warm Kick, Warm Toms and Wire Hats add three filter presets for drums.
+
 > **Work in progress.**
 
 **A stereo 3D Z-plane morphing filter cube and filter sequencer as a CLAP effect for the Akai MPC Sample.**
@@ -410,7 +412,7 @@ goes on into the other half, as a filter's Gain lets any modulation do.
 
 ## Presets
 
-Fifteen factory presets, inside the plug-in: Melodee lists them on the plug-in's PRESETS page (any host with CLAP preset
+Eighteen factory presets, inside the plug-in: Melodee lists them on the plug-in's PRESETS page (any host with CLAP preset
 discovery does). A preset sets every control but the edit filter's: it picks a filter and a sequence from the bank as
 it is, and leaves the bank alone. Each one's Output is set so it plays about as loud as the dry input (1 to 2 dB under
 it on a loudness meter's weighting, `tools/balance.sh`).
@@ -432,6 +434,13 @@ it on a loudness meter's weighting, `tools/balance.sh`).
 | Hit Steps | The resonators, a step on each hit (the envelope as Inc), part dry |
 | Bar Gate | Bar Gate on eighths, reset each bar |
 | Wander | Up And Down with Inc on quarters and Dec on quarter triplets: a walk between its walls |
+| Warm Kick | Acid Twins, a low resonant bump to bring out the knock of a kick and soften its click |
+| Warm Toms | Acid Twins, a higher and wider peak for tom fills |
+| Wire Hats | Low To Band, a midrange bite with a softer top end on hats |
+
+Warm Kick, Warm Toms and Wire Hats are starting points for individual drum tracks. Each uses a fixed cutoff
+and mixes in a little dry signal. Their settings come from comparing half-octave levels in clean and filtered
+recordings of the same rhythms. They use the existing cubes and contain no recorded audio.
 
 ## The screen
 
@@ -672,7 +681,7 @@ tools/artifacts.sh  # what the 8-frame control steps add to a tone under a movin
   for the sound to run, MORPH view catching up by itself while the sound sleeps). It writes the presets through a test loop to
   `build/demo-*.wav` (`demo-dry.wav` is the loop itself, `demo-every-cube.wav` sweeps each cube in turn) and the page
   to `build/screen-*.png`.
-- `tests/fingerprint.cpp` renders 167 fixed scenarios (each preset, each of the first sixteen cubes at three points,
+- `tests/fingerprint.cpp` renders 170 fixed scenarios (each preset, each of the first sixteen cubes at three points,
   random settings changed as it plays, other rates, other block sizes, the song stopping and jumping under a synced
   LFO; from 0.2.0 the factory's filters F17 – F32 at three points, a sequence under the stopping and jumping song,
   gates and the envelope moving a sequence, the edit filter changed as it plays; from 0.4.0 the factory's filters
@@ -682,7 +691,7 @@ tools/artifacts.sh  # what the 8-frame control steps add to a tone under a movin
   image).
 
 It has also been opened by Melodee's own CLAP host (hdslaveOS's `clap_check`: an effect, 46 parameters, stereo
-in and out, 15 presets, plays and restores its state) and its page drawn by Melodee's `--melodee-plugin-screen`
+in and out, 18 presets, plays and restores its state) and its page drawn by Melodee's `--melodee-plugin-screen`
 (the wheel loading filters, K1 picking a sequence, SEQ, FILTER and TRIG naming their K1-K3). It has not yet been run
 on the MPC.
 
