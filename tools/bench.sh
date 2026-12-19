@@ -5,6 +5,11 @@
 #   tools/bench.sh [SECONDS]
 # paint's figure is a block with the page painted every 40 ms: less worst's, a paint costs that times 15.
 set -eu
+job_hook="${SP16_JOB_HOOK:-${HOME:-}/Library/Application Support/hdslave-development/test-job.sh}"
+if [ -r "$job_hook" ]; then
+    . "$job_hook"
+    sp16_test_job "$(cd "$(dirname "$0")/.." && pwd -P)" --colima exclusive --docker-context "${DOCKER_CONTEXT:-colima-melodee}" -- "$(cd "$(dirname "$0")" && pwd -P)/${0##*/}" "$@"
+fi
 cd "$(dirname "$0")/.."
 CONTEXT=${DOCKER_CONTEXT:-colima-melodee}
 SECONDS_RUN=${1:-4}
