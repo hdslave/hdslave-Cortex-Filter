@@ -1,5 +1,7 @@
 # hdslave Cortex Filter
 
+**Downloads** · [SP-16 0.4.2](https://github.com/hdslave/hdslave-Cortex-Filter/releases/download/sp16-v0.4.2/CortexFilter-0.4.2-SP-16.zip) · [MPC Sample 0.4.2](https://github.com/hdslave/hdslave-Cortex-Filter/releases/download/v0.4.2/hdslave-Cortex-Filter-MPC-Sample-v0.4.2.zip)
+
 **Current release 0.4.2**. Warm Kick, Warm Toms and Wire Hats add three filter presets for drums.
 
 > **Work in progress.**
