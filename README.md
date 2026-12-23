@@ -209,11 +209,13 @@ In 0.3.10 the editor's plot, text and meters are laid out on the panel's own pix
 
 In 0.4.0 the bank has six more cubes and twelve more factory filters, F33 – F44 ([Cubes](#cubes)), and the editor's background is darker.
 
+In 0.4.3 the SP-16 build (`CORTEX_SP16`) leaves out what only the MPC uses: `melodee.screen/1` and the page drawn for it. A tap on a tab asks for its encoder page every time, the tab already shown included. A tap on the plot, on a list's row or on Inc, Dec or Reset still counts when the finger drifts up to 25 pixels, and Seq names Encoder 1 where it said K1. The sound and every other pixel are 0.4.2's.
+
 To create a stick ZIP after building, use a local [sp16plugins checkout](https://github.com/hdslave/sp16plugins).
-The ZIP contains `Plugins/CortexFilter.clap` and `PluginDocs/hdslave Cortex Filter-docs/`.
+The ZIP is `build/CortexFilter-<version>-SP-16.zip`. It contains `Plugins/CortexFilter.clap` and `PluginDocs/hdslave Cortex Filter-docs/`: the SP-16 guide, its pictures and the licences. The script stops if the binary or the text names the MPC's screen.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/sp16/CortexFilter.clap build/hdslave-Cortex-Filter-freesp16-0.4.0.zip
+tools/package-sp16.sh /path/to/sp16plugins
 ```
 
 ## Signal flow

@@ -53,6 +53,11 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
 `src/screen_sp16.h` draws the SP-16 page: 780 x 285, shown one canvas pixel to one panel pixel by DriftOS (called
 hdslaveOS-SP16 until 2026-12-08).
 
+- **Nothing of the MPC's page is in this build** (`CORTEX_SP16`, 0.4.3 on): keep the Melodee extension, `Page`'s
+  drawing and what `Screen` draws for it behind `#if ! CORTEX_SP16`. `testSp16Only` (`tests/host.cpp`) looks for its
+  text in the object, and `tools/package-sp16.sh` stops on it. There the tests' scripted page input (`PageInput`)
+  goes through the SP-16 screen's selector and tabs.
+- **A tap may drift.** The panel is resistive: `Editor::drifted` gives a tap 25 px where only a tap does something.
 - **No C library maths for every pixel or column.** In the ARMv7 build `std::floor`, `std::lround` and `std::log10`
   are calls into libm, and the old paint made thousands of them. Use `floorInt`, `ceilInt` and `roundInt`, and
   keep logarithms out of the plot (it compares power ratios with a table of thresholds). A few calls a paint are
