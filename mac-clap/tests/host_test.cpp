@@ -496,6 +496,126 @@ bool testQueuedPanelEdits (const clap_plugin_t* plug, const hdslave_desktop_debu
     return ok;
 }
 
+// A panel edit, or a value from a mapped MIDI controller, and the host's own value for the same parameter in one block
+// or flush. The panel's goes in at frame 0 and the controller's at its own frame, each after the host's events of that
+// frame: a host value later in the call is the last the filter takes, so the older one is not told to the host. The
+// panel's gestures still go in pairs.
+bool testPanelEditWithHostValue (const clap_plugin_t* plug, const hdslave_desktop_debug_api_t* dbg, StrictHostCtx& ctx)
+{
+    const auto* params = static_cast<const clap_plugin_params_t*> (plug->get_extension (plug, CLAP_EXT_PARAMS));
+    const auto* state = static_cast<const clap_plugin_state_t*> (plug->get_extension (plug, CLAP_EXT_STATE));
+    union Event
+    {
+        clap_event_header_t header;
+        clap_event_param_value_t param;
+        clap_event_midi_t midi;
+    };
+    struct List
+    {
+        Event events[2] {};
+        uint32_t count = 0;
+        static uint32_t CLAP_ABI size (const clap_input_events_t* l) { return static_cast<const List*> (l->ctx)->count; }
+        static const clap_event_header_t* CLAP_ABI get (const clap_input_events_t* l, uint32_t i) { return &static_cast<const List*> (l->ctx)->events[i].header; }
+    };
+    auto call = [&] (bool process, const List& list) {
+        ToldHost told { &ctx, {} };
+        const clap_input_events_t in { const_cast<List*> (&list), List::size, List::get };
+        const clap_output_events_t out { &told, ToldHost::push };
+        float inL[256] {}, inR[256] {}, outL[256] {}, outR[256] {};
+        float* inPtrs[2] = { inL, inR };
+        float* outPtrs[2] = { outL, outR };
+        clap_audio_buffer_t inBuf { inPtrs, nullptr, 2, 0, 0 }, outBuf { outPtrs, nullptr, 2, 0, 0 };
+        clap_process_t proc {};
+        proc.frames_count = 256;
+        proc.audio_inputs = &inBuf;
+        proc.audio_inputs_count = 1;
+        proc.audio_outputs = &outBuf;
+        proc.audio_outputs_count = 1;
+        proc.in_events = &in;
+        proc.out_events = &out;
+        ctx.lastOutTime = 0;
+        if (process) plug->process (plug, &proc);
+        else params->flush (plug, &in, &out);
+        if (plug->on_main_thread) plug->on_main_thread (plug);
+        return told;
+    };
+    auto hosts = [] (List& list, uint32_t time, clap_id id, double value) {
+        auto& e = list.events[list.count++].param;
+        e = {};
+        e.header = { sizeof (e), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
+        e.param_id = id;
+        e.note_id = e.port_index = e.channel = e.key = -1;
+        e.value = value;
+    };
+    int checks = 0, failed = 0;
+    auto check = [&] (bool c, const char* what, const char* name) {
+        ++checks;
+        if (c) return;
+        ++failed;
+        std::fprintf (stderr, "FAIL: %s (%s)\n", what, name);
+    };
+    clap_param_info_t mapped {};
+    for (uint32_t i = 0; i < params->count (plug); ++i)
+    {
+        clap_param_info_t info {};
+        if (!params->get_info (plug, i, &info) || (info.flags & CLAP_PARAM_IS_STEPPED) != 0) continue;
+        if (mapped.max_value == mapped.min_value) mapped = info;
+        const double span = info.max_value - info.min_value, own = info.min_value + 0.25 * span, panels = info.min_value + 0.75 * span;
+        auto now = [&] { double v = 0.0; params->get_value (plug, info.id, &v); return v; };
+        auto same = [&] (double a, double b) { return std::fabs (a - b) <= 1.0e-6 * span; };
+        for (const bool process : { true, false })
+            for (const uint32_t at : { 0u, 50u })
+            {
+                List list;
+                hosts (list, at, info.id, own);
+                dbg->panel_set (plug, info.id, panels);
+                const ToldHost told = call (process, list);
+                double shown = own; // the host applies its own as it sends it, then what it is told
+                for (const auto& [id, v] : told.values) if (id == info.id) shown = v;
+                check (same (now(), at == 0 ? panels : own), "the later of the panel's edit and the host's value stands", info.name);
+                check (same (shown, now()), "the panel's edit left the host showing another value", info.name);
+                check (told.open.empty() && !told.unpaired, "a gesture left open", info.name);
+                dbg->panel_set (plug, info.id, panels); // on its own, told as ever
+                const ToldHost next = call (process, List {});
+                check (!next.values.empty() && next.values.back().first == info.id && same (next.values.back().second, panels) && same (now(), panels),
+                       "a panel edit on its own was not told", info.name);
+            }
+    }
+    // CC 20 on the first of them: the state's last 128 words are the controllers' parameters.
+    MemStream saved;
+    const clap_ostream_t os { &saved, MemStream::write };
+    check (state->save (plug, &os) && saved.data.size() > 512, "state save", mapped.name);
+    if (saved.data.size() > 512)
+    {
+        const uint32_t id = mapped.id;
+        std::memcpy (saved.data.data() + saved.data.size() - 512 + 20 * 4, &id, 4);
+        const clap_istream_t is { &saved, MemStream::read };
+        check (state->load (plug, &is), "state load", mapped.name);
+        const double own = mapped.min_value + 0.25 * (mapped.max_value - mapped.min_value);
+        for (const uint32_t at : { 10u, 30u, 50u }) // the host's value; the controller (at full) at 30
+        {
+            List list;
+            auto cc = [&] {
+                auto& e = list.events[list.count++].midi;
+                e = {};
+                e.header = { sizeof (e), 30, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0 };
+                e.data[0] = 0xb0, e.data[1] = 20, e.data[2] = 127;
+            };
+            if (at > 30) cc();
+            hosts (list, at, id, own);
+            if (at <= 30) cc();
+            const ToldHost told = call (true, list);
+            double shown = own, now = 0.0;
+            for (const auto& [told_, v] : told.values) if (told_ == id) shown = v;
+            params->get_value (plug, id, &now);
+            check (std::fabs (now - (at > 30 ? own : mapped.max_value)) < 1.0e-6, "the later of the controller and the host's value stands", mapped.name);
+            check (std::fabs (shown - now) < 1.0e-6, "the controller left the host showing another value", mapped.name);
+        }
+    }
+    std::printf ("%s  edits against the host's values: %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
+    return failed == 0;
+}
+
 bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
 {
     std::string baseName;
@@ -714,7 +834,7 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
             writePpm (snapDir + "/" + baseName + ".ppm", px, pw, ph);
 
         dbg->ui_close (plug);
-        if (!testQueuedPanelEdits (plug, dbg, ctx, gw, gh))
+        if (!testQueuedPanelEdits (plug, dbg, ctx, gw, gh) || !testPanelEditWithHostValue (plug, dbg, ctx))
             return false;
     }
 
