@@ -582,7 +582,7 @@ struct Editor final : Screen::ResponseSink
         if (!view.count)
         {
             c.text(12, 151, cubeW, "Sequence off", white, 2);
-            c.text(12, 187, cubeW, "K1 selects sequence", muted, 1);
+            c.text(12, 187, cubeW, "Encoder 1 selects sequence", muted, 1);
             return;
         }
         c.text(cubeW - 10 - Canvas::width(view.page, 0), smallY, cubeW, view.page, violet, 0);
@@ -835,6 +835,19 @@ struct Editor final : Screen::ResponseSink
         return paintV2(out.pixels, out.width, out.height, out.stride, out.now_ms, s, values, asked, force, &rect, 1) > 0;
     }
 
+    static bool onTab(int x, int y) { return y < navH && x >= navX; }
+
+    // The panel is resistive: a finger that taps drifts by up to 25 px or so. Where only a tap does something (the
+    // plot, a trigger's card) or a drag moves by whole rows (a list), that much is still a tap. The cube and the
+    // value cards follow the finger almost at once.
+    bool drifted(int x, int y) const
+    {
+        const int dx = std::abs(x - downX), dy = std::abs(y - downY);
+        const bool taps = target == Target::plot || target == Target::list
+                          || (target == Target::control && dragId >= ParamId::trigInc && dragId <= ParamId::trigReset);
+        return taps ? std::max(dx, dy) > 25 : dx + dy > 4;
+    }
+
     bool touch(int phase, int x, int y, Screen &s, const std::atomic<float> *values, hdui::Edits &edits)
     {
         const int group = s.groupIndex();
@@ -844,7 +857,7 @@ struct Editor final : Screen::ResponseSink
             moved = false;
             downX = x;
             downY = y;
-            if (y < navH && x >= navX)
+            if (onTab(x, y))
             {
                 s.selectGroup(std::min(7, (x - navX) / tabW));
                 dirty = true;
@@ -886,7 +899,7 @@ struct Editor final : Screen::ResponseSink
         }
         if (target == Target::none)
             return false;
-        moved |= std::abs(y - downY) + std::abs(x - downX) > 4;
+        moved |= drifted(x, y);
         if (phase == SIXTEEN_TOUCH_MOVE && moved)
         {
             if (target == Target::cube)

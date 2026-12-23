@@ -2224,6 +2224,15 @@ void testSixteenScreenV2AndRemoteControls ()
     for (int k = 0; k < 6; ++k)
         v2->selector_turn (a.plugin, 1);
     CHECK (suggestedPages.back() == 2);
+    // The tab shown, tapped again, suggests its page again: the host's may have moved since. The rest of the page
+    // suggests only a page that changed.
+    suggestedPages.clear();
+    CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 218 + 1 * 70 + 30, 24));
+    v2->touch (a.plugin, SIXTEEN_TOUCH_UP, 218 + 1 * 70 + 30, 24);
+    CHECK (suggestedPages.size() == 1 && suggestedPages.back() == 2);
+    CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 300, 150));
+    v2->touch (a.plugin, SIXTEEN_TOUCH_UP, 300, 150);
+    CHECK (suggestedPages.size() == 1);
 
     // Back to CUBE (page 0).
     CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 218 + 30, 24));
@@ -2278,6 +2287,73 @@ void testSixteenScreenV2AndRemoteControls ()
     v2->on_open (a.plugin, prefW, prefH);
     CHECK (suggestedPages.size() == 1 && suggestedPages.back() == 11);
     v2->on_close (a.plugin);
+}
+
+// The SP-16's panel is resistive, so a finger that taps drifts. Up to 25 px of it, a tap on the plot, a list's row or a
+// trigger's card is still a tap. Past that the plot and the card take it back, and a list scrolls by whole rows.
+void testSixteenTapDrift()
+{
+    Instance a;
+    const auto* v2 = static_cast<const sixteen_plugin_screen_t*> (a.plugin->get_extension (a.plugin, SIXTEEN_EXT_SCREEN));
+    CHECK (v2 != nullptr);
+    if (v2 == nullptr)
+        return;
+    const uint16_t W = SIXTEEN_SCREEN_DEFAULT_WIDTH, H = SIXTEEN_SCREEN_DEFAULT_HEIGHT;
+    v2->on_open (a.plugin, W, H);
+    auto tap = [&] (Instance& on, int x, int y, int dx, int dy) {
+        CHECK (v2->touch (on.plugin, SIXTEEN_TOUCH_DOWN, x, y));
+        v2->touch (on.plugin, SIXTEEN_TOUCH_MOVE, x + dx, y + dy);
+        v2->touch (on.plugin, SIXTEEN_TOUCH_UP, x + dx / 2, y + dy / 2);
+    };
+    std::vector<uint32_t> pixels ((size_t) W * H, 0u);
+    sixteen_screen_surface_t surf { sizeof (surf), SIXTEEN_SCREEN_VERSION, pixels.data(), W, H, W, 0, 5000 };
+    sixteen_screen_rect_t rects[SIXTEEN_SCREEN_MAX_DIRTY] = {};
+    // CUBE's plot, the name of its view (no sound runs, so nothing else on it moves).
+    auto plot = [&] {
+        for (int i = 0; i < 6; ++i) // MORPH view's landscape is worked out over a few paints
+            surf.now_ms += 40, v2->render (a.plugin, &surf, true, rects, SIXTEEN_SCREEN_MAX_DIRTY);
+        std::vector<uint32_t> view;
+        for (int y = 58; y < H; ++y)
+            view.insert (view.end(), pixels.begin() + y * W + 217, pixels.begin() + y * W + 500);
+        return view;
+    };
+    plot();
+    const auto history = plot();
+    tap (a, 350, 170, 0, 0);
+    const auto landscape = plot();
+    CHECK (history != landscape);
+    tap (a, 350, 170, 18, -18);
+    CHECK (plot() == history);
+    tap (a, 350, 170, -25, 25);
+    CHECK (plot() == landscape);
+    tap (a, 350, 170, 40, 0);
+    CHECK (plot() == landscape);
+    tap (a, 350, 170, 0, 0);
+    // KNOBS: a row tapped with some drift is picked (its knob is then the one the selector edits).
+    v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 218 + 4 * 70 + 30, 24);
+    v2->touch (a.plugin, SIXTEEN_TOUCH_UP, 218 + 4 * 70 + 30, 24);
+    const double freq = a.value ("Freq");
+    tap (a, 100, 101 + 43 + 20, 14, -16);          // the second row, Freq
+    CHECK (v2->selector_push (a.plugin) && v2->selector_turn (a.plugin, -4) && v2->selector_push (a.plugin));
+    NEAR (a.value ("Freq"), freq - 4.0 / 128.0, 1e-6);
+    v2->on_close (a.plugin);
+    // TRIG 2/2's INC: a tap with some drift fires it, as a still one does (the sequence steps on).
+    const Stereo x = loop (48000.0, 1.0);
+    auto heard = [&] (int dx) {
+        Instance b;
+        b.setup ({ { "Sequence", 1 }, { "Inc Clock", 0 } }, 0.3);
+        v2->on_open (b.plugin, W, H);
+        CHECK (v2->touch (b.plugin, SIXTEEN_TOUCH_DOWN, 218 + 3 * 70 + 30, 24));
+        v2->touch (b.plugin, SIXTEEN_TOUCH_UP, 218 + 3 * 70 + 30, 24);
+        for (int k = 0; k < 6; ++k)
+            v2->selector_turn (b.plugin, 1);
+        if (dx >= 0)
+            tap (b, 566, 115, dx, 0);
+        return b.run (x, 128, {}, 2, nullptr, false);
+    };
+    const Stereo rest = heard (-1), fired = heard (0);
+    CHECK (maxDifference (rest, fired) > 0.01f);
+    CHECK (maxDifference (heard (20), fired) == 0.0f);
 }
 
 // An SP-16 host that saves a plug-in's state only once it is marked dirty (freesp16 0.4.1): this one offers no
@@ -2627,6 +2703,7 @@ int main (int argc, char** argv)
     testSixteenScreen (folder);
     testSixteenPresetCaption();
     testSixteenScreenV2AndRemoteControls ();
+    testSixteenTapDrift();
     testSixteenSaveMarks();
     testSixteenPartialPaints();
     if (argc > 3)

@@ -1342,10 +1342,12 @@ void applySp16Edits (Plugin& p, const uint32_t nextIds[2], int nextCount, const 
     markSp16Edits (p);
 }
 
-void suggestSp16Page (Plugin& p, uint32_t prevPage)
+// The encoders' page for what the editor shows: when that changed, and on every tap of a tab, the one shown included,
+// because the host's page may have moved since (SPEC 6.2).
+void suggestSp16Page (Plugin& p, uint32_t prevPage, bool always = false)
 {
     const uint32_t nowPage = p.screen.currentRemotePageId();
-    if (nowPage != prevPage && p.hostRemote != nullptr && p.hostRemote->suggest_page != nullptr)
+    if ((always || nowPage != prevPage) && p.hostRemote != nullptr && p.hostRemote->suggest_page != nullptr)
         p.hostRemote->suggest_page (p.host, nowPage);
 }
 
@@ -1517,7 +1519,7 @@ bool spTurnCommon (const void* plugin, int32_t delta, bool suggest)
     const int nextCount = p.sp16Editor ? p.sp16Editor->activeDragParams (nextIds) : 0;
     applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore, count, bankBefore);
     if (suggest)
-        suggestSp16Page (p, prevPage);
+        suggestSp16Page (p, prevPage, phase == SIXTEEN_TOUCH_DOWN && sp16::Editor::onTab (x, y));
     return used;
 }
 
