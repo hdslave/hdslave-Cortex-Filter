@@ -34,7 +34,7 @@
              return;
 --- a/src/cortex.cpp
 +++ b/src/cortex.cpp
-@@ -1585,11 +1585,22 @@
+@@ -1631,12 +1631,23 @@
  const sixteen_plugin_screen_v1_t spExtension { nullptr, spV1Close, spDraw, spTouch, spTurn, spPush, spKnobs };
  const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls };
  
@@ -52,7 +52,8 @@
  {
      if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &spV2Extension;
      if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &spExtension;
-     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
+     // The Sample Plugin SDK's ID for the same table, for a host that knows only that one.
+     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0 || std::strcmp (id, SAMPLE_SCREEN_CLAP) == 0) return &screenExtension;
 +    if (std::strcmp (id, CLAP_EXT_HDSLAVE_TILES) == 0) return &tilesExtension;
      if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
      if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0)

@@ -19,7 +19,7 @@
 #include <strings.h>
 
 #ifndef CORTEX_VERSION
-#define CORTEX_VERSION "0.4.3"
+#define CORTEX_VERSION "0.5.1"
 #endif
 
 namespace cortex
@@ -37,6 +37,8 @@ enum : uint32_t
     // 0.2.0: the edit filter's settings, in filters.h's field order (editCube + field).
     editCube, morphOffset, freqOffset, transformOffset, morphGain, freqGain, transformGain, enterFade, exitFade,
     gainLeft, gainRight, distLeft, distRight, transformDist,
+    // 0.5.0: what the envelope follows, the input or the sidechain.
+    envSource,
     count
 };
 }
@@ -115,6 +117,15 @@ static_assert (sizeof (resetBeats) / sizeof (resetBeats[0]) == sizeof (resetChoi
 // fires again once it has fallen 6 dB under the level.
 inline const char* const envTriggerChoices[] = { "Off", "Inc", "Dec", "Reset" };
 constexpr float trigHysteresisDb = 6.0f;
+// What the envelope follower hears: the input, or the sidechain (the second stereo input, which hdslaveOS and Melodee
+// fill with the track chosen on the plug-in's SIDECHAIN page). The SP-16 build has no second input and no row for
+// it: there the envelope follows the input whichever is set.
+inline const char* const envSourceChoices[] = { "Input", "Sidechain" };
+#if defined(__arm__)
+constexpr bool hasSidechain = false;
+#else
+constexpr bool hasSidechain = true;
+#endif
 // Inc, Dec and Reset as parameters: a trigger each time one goes from Low to High (a gate's rising edge).
 inline const char* const gateChoices[] = { "Low", "High" };
 inline const char* const offOnChoices[] = { "Off", "On" };
@@ -192,6 +203,7 @@ inline constexpr Param paramTable[] = {
     WHOLE (distLeft, "Left Dist", "Edit Filter", distLowest, distHighest, distLowest, wholeDb),
     WHOLE (distRight, "Right Dist", "Edit Filter", distLowest, distHighest, distLowest, wholeDb),
     CHOICE (transformDist, "Xform > Dist", "Edit Filter", offOnChoices, 0.0f),
+    CHOICE (envSource, "Env Source", "Envelope", envSourceChoices, 0.0f),
 };
 #undef CONT
 #undef WHOLE

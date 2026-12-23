@@ -2,7 +2,7 @@
 
 Move through a filter cube, sequence stored filters and route an LFO or the input envelope to its axes.
 
-Version **0.4.3**. Tap a tab, also the one already shown, to put its controls on the encoders. On list pages, turn SELECT through the rows to change the six-card bank. The cards match the hardware encoders.
+Version **0.5.1**. Tap a tab, also the one already shown, to put its controls on the encoders. On list pages, turn SELECT through the rows to change the six-card bank. The cards match the hardware encoders.
 
 [![Cortex Filter on SP-16 with labeled controls](overview.webp)](overview.webp)
 

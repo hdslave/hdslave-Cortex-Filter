@@ -43,7 +43,7 @@ SECTIONS = {
     "sp16": {"Cube": "cube", "Filter": "filter", "Filter · bank 2": "filter-2", "Filter · bank 3": "filter-3", "Seq": "seq", "Trig": "trig",
              "Trig · bank 2": "trig-2", "Knobs": "knobs", "LFO": "lfo", "LFO · bank 2": "lfo-2", "Env": "env", "Out": "out"},
     "mpc": {"Cube": ["cube"], "Filter": [f"filter-{k}" for k in range(1, 6)], "Sequencer": ["seq"], "Triggers": ["trig-1", "trig-2"],
-            "Knobs": ["knobs-1", "knobs-2"], "LFO": ["lfo-1", "lfo-2", "lfo-3"], "Envelope follower": ["env-1", "env-2"], "Output": ["out-1", "out-2"]},
+            "Knobs": ["knobs-1", "knobs-2"], "LFO": ["lfo-1", "lfo-2", "lfo-3"], "Envelope follower": ["env-1", "env-2", "env-3"], "Output": ["out-1", "out-2"]},
 }
 DEVICE = {"sp16": "SP-16", "mpc": "MPC SAMPLE"}
 

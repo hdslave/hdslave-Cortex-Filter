@@ -209,7 +209,7 @@ In 0.3.10 the editor's plot, text and meters are laid out on the panel's own pix
 
 In 0.4.0 the bank has six more cubes and twelve more factory filters, F33 – F44 ([Cubes](#cubes)), and the editor's background is darker.
 
-In 0.4.3 the SP-16 build (`CORTEX_SP16`) leaves out what only the MPC uses: `melodee.screen/1` and the page drawn for it. A tap on a tab asks for its encoder page every time, the tab already shown included. A tap on the plot, on a list's row or on Inc, Dec or Reset still counts when the finger drifts up to 25 pixels, and Seq names Encoder 1 where it said K1. The sound and every other pixel are 0.4.2's.
+In 0.5.1 the SP-16 build (`CORTEX_SP16`) leaves out what only the MPC uses: `melodee.screen/1` and the page drawn for it. A tap on a tab asks for its encoder page every time, the tab already shown included. A tap on the plot, on a list's row or on Inc, Dec or Reset still counts when the finger drifts up to 25 pixels, and Seq names Encoder 1 where it said K1. The sound and every other pixel are 0.4.2's.
 
 To create a stick ZIP after building, use a local [sp16plugins checkout](https://github.com/hdslave/sp16plugins).
 The ZIP is `build/CortexFilter-<version>-SP-16.zip`. It contains `Plugins/CortexFilter.clap` and `PluginDocs/hdslave Cortex Filter-docs/`: the SP-16 guide, its pictures and the licences. The script stops if the binary or the text names the MPC's screen.
@@ -225,7 +225,7 @@ in (stereo) ──► Drive (soft saturation) ──► the filter: its cube, up
                                               Morph (X) · Freq (Y) · Transform (Z)
                                               moved by:  the knobs (glided by Glide)
                                                          + the LFO (three axes, phase-spread)
-                                                         + the envelope follower (the input's level)
+                                                         + the envelope follower (the input's level, or the sidechain's)
                                               each axis then scaled by the filter's gain and moved by its offset
                                               (or Transform's sum driving the distortion instead)
                                               Spread: the left and right channels at two points on Morph
@@ -266,10 +266,30 @@ interpolated linearly per sample across each step; gains glide every sample.
 | Env Attack | 0.1 – 200 ms | |
 | Env Release | 5 ms – 2 s | |
 | Env > Morph, > Freq, > Transform | ±100 % | Depth on each axis: 100 % moves it the axis's whole length at full level |
+| Env Source | Input, Sidechain | What the envelope follows ([The sidechain](#the-sidechain)) |
 
 The point never leaves the cube: knobs plus modulation stop at its walls. Spread, the LFO and envelope depths and Env
 Gain glide over 20 ms, as Emphasis does, so turning them moves the point smoothly. A preset glides in the same way; a
 saved state (a project opening) lands at once, so it starts sounding as it was saved.
+
+### The sidechain
+
+Since 0.5.0 Cortex Filter has a second stereo input, **Sidechain**. In hdslaveOS and Melodee 1.1, turn past the
+plug-in's last page to **SIDECHAIN** and pick the track that keys it with K1. Then set **Env Source** (the last row of
+ENV) to Sidechain: the envelope, with its gain, attack, release, depths and trigger, follows that track instead of the
+input. A kick can open the filter on a pad, or step a sequence through **Env Trigger**. Nothing of the sidechain is
+heard. With no track picked, the key is silence and the envelope falls.
+
+- Input is the default, and what every project and preset from before 0.5.0 loads as. Its sound is unchanged to the
+  bit, and such a project still saves to the same bytes.
+- Keyed, the effect does not sleep while something uses the envelope (a depth, or Env Trigger with a sequence on): a
+  host puts an effect to sleep by its own input's silence, and the key may still play. While nothing uses it, the
+  envelope is held at 0, so a depth or a trigger turned on later starts from there.
+- The SP-16 edition has no second input. There the envelope follows the input whichever is set, and the parameter is
+  marked hidden.
+- The desktop build does not have it yet.
+
+Not yet run on the MPC.
 
 ## Filters
 
@@ -469,7 +489,8 @@ Hosts without this screen interface can use the CLAP parameter list.
 - **SEQ** programs the sequence Sequence picks: seven of its steps round the cursor, the one playing marked (P or H
   while it waits). The wheel moves along the steps; Push edits one (the wheel picks a filter, a command, Insert Step,
   which puts a Pause before it, or Delete Step; Minus / Plus jump eight; Push sets it); after the steps, **+ Add Step**
-  adds the filter Filter picks, and **Restore** (pushed twice) puts the factory's sequence back. K1-K3 turn Sequence,
+  adds the filter Filter picks. The MPC's **ERASE** key deletes the step in hand (0.5.0; on a host that offers the key,
+  as hdslaveOS and Melodee 1.1 do), and **Restore** (pushed twice) puts the factory's sequence back. K1-K3 turn Sequence,
   Inc Clock and Reset Clock.
 - **TRIG**: the sequencer's clocks and triggers, with the sequence's steps beside them as squares. Push on Inc, Dec or
   Reset fires it (and asks Melodee to run the sound, so a sleeping effect takes it); a press the sound has not taken
@@ -502,7 +523,7 @@ instruction a cycle):
 | The same with the filter's distortion on both sides | about 151,000 | 3.1 % |
 | The same distorted, Acid Steps stepping every sixteenth | about 88,000 | 1.8 % |
 | Typical: a five-band cube moved by the LFO | about 55,000 | 1.1 % |
-| Standing still | about 39,000 | 0.8 % |
+| Standing still | about 39,400 | 0.8 % |
 
 On the SP-16 build, reusing identical band settings and skipping the distortion curve when both channels are within
 its linear range reduced average instructions per 128-frame block by 1.9% with a slow LFO, 3.8% in the moving
@@ -682,7 +703,8 @@ tools/artifacts.sh  # what the 8-frame control steps add to a tone under a movin
   for, woken by an input or the page opening, the graphs
   follow the sound and the knobs, drawing a new frame every 40 ms of playback, its controls set the values the host hears, the wheel
   loading filters, an edit kept in its filter, Copy and Restore, a step edited on SEQ, Inc pressed on TRIG asking
-  for the sound to run, MORPH view catching up by itself while the sound sleeps). It writes the presets through a test loop to
+  for the sound to run, MORPH view catching up by itself while the sound sleeps; a page edit and the host's own value
+  for one parameter in one block or flush, the host's played and the page's never told). It writes the presets through a test loop to
   `build/demo-*.wav` (`demo-dry.wav` is the loop itself, `demo-every-cube.wav` sweeps each cube in turn) and the page
   to `build/screen-*.png`.
 - `tests/fingerprint.cpp` renders 170 fixed scenarios (each preset, each of the first sixteen cubes at three points,
@@ -704,11 +726,14 @@ on the MPC.
 Copy `build/CortexFilter.clap` to `Melodee/Plugins/hdslave/hdslave Cortex Filter.clap` on the card, then
 add it to a track's effects. It needs only libc and libm, glibc 2.35 or newer (the MPC has 2.39).
 
+Copy `assets/picker.png` beside it as `hdslave Cortex Filter.png`: hdslaveOS 1.1 shows it in the Plug-ins picker. Other hosts
+ignore it.
+
 ## Credits
 
 - The screen's type: Departure Mono, copyright 2022–2024 Helena Zhang, SIL Open Font License 1.1
   (`licenses/OFL-departure-mono.txt`); its glyphs are rasterized into `src/ui/font.h`.
-- The screen extension's header, `src/melodee_screen.h`, is from Melodee by Kerem Kiliç (Ellic Studio), MIT.
+- The screen extension's headers, `src/melodee_screen.h` and `src/sample_screen.h`, are from Melodee by Kerem Kiliç (Ellic Studio), MIT.
 - The SP-16 screen extension headers (`third_party/sp16plugins/sixteen/screen.h` and `screen-v1.h`) are from `sp16plugins`, MIT (`licenses/MIT-freesp16-sdk.txt`).
 - CLAP headers: MIT license, `third_party/clap/LICENSE`.
 - The vowel formants are the standard published tenor values (five formants' frequency, level and bandwidth).

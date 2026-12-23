@@ -148,7 +148,7 @@ void mpcPages()
         { "trig-1", 3, 0, "acid-sequence", {} }, { "trig-2", 3, 3, "acid-sequence", {} },
         { "knobs-1", 4, 0, "init", {} }, { "knobs-2", 4, 2, "init", {} },
         { "lfo-1", 5, 0, "talking-loop", {} }, { "lfo-2", 5, 3, "talking-loop", {} }, { "lfo-3", 5, 4, "talking-loop", {} },
-        { "env-1", 6, 0, "envelope-wah", {} }, { "env-2", 6, 3, "envelope-wah", {} },
+        { "env-1", 6, 0, "envelope-wah", {} }, { "env-2", 6, 3, "envelope-wah", {} }, { "env-3", 6, 4, "envelope-wah", {} },
         { "out-1", 7, 0, "wide-space", {} }, { "out-2", 7, 1, "wide-space", {} },
     };
     for (const Page& p : pages)
