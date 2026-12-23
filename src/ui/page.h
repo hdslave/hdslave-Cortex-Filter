@@ -3,7 +3,9 @@
 // the pictures only it can draw. Drawing and logic only: no threads, nothing but the standard library, and its one
 // picture taken from the heap at its first paint (so an instance never shown does not carry 279 KB for it); the
 // plug-in calls it from the main thread. Anvil's and Slink's page, with one addition for Cortex Filter: a picture
-// group may take the whole body (tallCustom), K1-K3 then shown as a slim strip under it.
+// group may take the whole body (tallCustom), K1-K3 then shown as a slim strip under it. The SP-16 build
+// (CORTEX_SP16) keeps the groups, the cursor and the inputs and leaves this page's drawing out: its editor draws
+// them itself (screen_sp16.h).
 //
 // The controls, as on hdslave Machine's page: the wheel moves the cursor a row; Push edits the row (the wheel then
 // changes it: a choice a step, a knob 1/128 of its range, 1/1024 with Shift; Push again leaves) or presses it if it
@@ -241,6 +243,7 @@ public:
         return true;
     }
 
+#if ! CORTEX_SP16
     // K1-K3: the cursor's row and the two under it (a button turns nothing), or what a picture page says.
     void knobs (uint32_t ids[3]) const
     {
@@ -283,6 +286,7 @@ public:
             std::memcpy (pixels + (size_t) y * (size_t) stride, frame + y * width, sizeof (uint32_t) * width);
         return true;
     }
+#endif
 
     // The body needs another full paint for its own animation.
     virtual bool animating (const Host&) const { return false; }
@@ -295,14 +299,17 @@ protected:
     virtual int groupCount() const = 0;
     virtual const Group& groupAt (int index) const = 0;
     virtual void read (uint32_t id, Value& out) const = 0;
+#if ! CORTEX_SP16
     virtual void drawFxStrip (Raster&, const Host&, int height) = 0;
     virtual void drawTitle (Raster&, const Host&) const = 0;
     virtual void drawStatus (Raster&, const Host&, int /* right */) {}                          // the header's right
     virtual void drawPanel (Raster&, const Host&, int /* x */, int /* y */, int /* w */, int /* h */) {}  // beside a list
     virtual void drawCustom (Raster&, const Host&, int /* x */, int /* y */, int /* w */, int /* h */) {} // a picture group
+#endif
     virtual bool customInput (int, Key, int, bool, Edits&) { return false; }
     virtual bool customEditing() const { return false; }               // a picture group wants Minus / Plus now
     virtual void pressed (uint32_t id, Edits& out) { out.press (id); } // a button row pushed
+#if ! CORTEX_SP16
     virtual bool tallCustom() const { return false; } // a picture group takes the body and the cards' room
     virtual void customKnobs (int, uint32_t[3]) const {}
     virtual void legend (const char* lines[6]) const
@@ -310,6 +317,7 @@ protected:
         lines[0] = "WHEEL  ROW", lines[1] = "PUSH   EDIT", lines[2] = "-/+  GROUP", lines[3] = "EDIT: -/+ STEP", lines[4] = "K1-K3",
         lines[5] = "TURN ROWS";
     }
+#endif
 
     const Group& group() const { return groupAt (current); }
     Ink accent (const Host& h) const { return h.accent != 0 ? (h.accent | 0xff000000u) : colours.accent; }
@@ -348,6 +356,7 @@ protected:
 private:
     uint32_t* frame = nullptr; // the picture drawn into, width x height: taken at the first paint, not per instance
 
+#if ! CORTEX_SP16
     void draw (Raster& r, const Host& host)
     {
         const Palette& c = colours;
@@ -547,5 +556,6 @@ private:
 
 protected:
     virtual const char* customLabel (uint32_t) const { return ""; } // a short name for K1-K3's strip, "" for the list's
+#endif
 };
 } // namespace hdui

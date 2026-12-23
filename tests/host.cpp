@@ -44,6 +44,7 @@ const clap_plugin_factory* factory = nullptr;
 int screenRuns = 0;
 int rescans = 0, flushes = 0, paints = 0, presetsLoaded = 0, presetErrors = 0, processes = 0;
 int redraw16Requests = 0, remoteChangedCount = 0;
+bool melodeeAsked = false; // the plug-in looked for Melodee's screen
 std::vector<clap_id> suggestedPages;
 clap_id nextTimerId = 100;
 std::vector<std::pair<clap_id, uint32_t>> registeredTimers;
@@ -86,7 +87,7 @@ const void* hostExtension (const clap_host*, const char* id)
         [] (const clap_host*, uint32_t, const char*, const char*, int32_t, const char*) { ++presetErrors; },
         [] (const clap_host*, uint32_t, const char*, const char*) { ++presetsLoaded; },
     };
-    if (std::strcmp (id, MELODEE_SCREEN_CLAP_HOST) == 0) return &screen;
+    if (std::strcmp (id, MELODEE_SCREEN_CLAP_HOST) == 0) return melodeeAsked = true, &screen;
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_HOST) == 0) return &screen16;
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) return &remote;
     if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timer;
@@ -379,6 +380,45 @@ struct Memory
     } };
 };
 
+// The page's wheel, Push and Minus / Plus from a script, as Melodee sends them. The SP-16 build has no Melodee page:
+// there they are the selector's turns and presses and taps on the tabs.
+struct PageInput
+{
+    const clap_plugin* plugin;
+#if CORTEX_SP16
+    const sixteen_plugin_screen_t* screen;
+    int tab = 0;
+    explicit PageInput (Instance& a)
+        : plugin (a.plugin), screen (static_cast<const sixteen_plugin_screen_t*> (plugin->get_extension (plugin, SIXTEEN_EXT_SCREEN)))
+    {
+        screen->on_open (plugin, SIXTEEN_SCREEN_DEFAULT_WIDTH, SIXTEEN_SCREEN_DEFAULT_HEIGHT);
+    }
+    bool operator() (uint32_t kind, int value)
+    {
+        if (kind == MELODEE_SCREEN_WHEEL)
+            return screen->selector_turn (plugin, value);
+        if (kind == MELODEE_SCREEN_PUSH)
+            return screen->selector_push (plugin);
+        tab = std::clamp (tab + value, 0, 7);
+        const int x = 218 + tab * 70 + 30;
+        const bool used = screen->touch (plugin, SIXTEEN_TOUCH_DOWN, x, 24);
+        screen->touch (plugin, SIXTEEN_TOUCH_UP, x, 24);
+        return used;
+    }
+#else
+    const melodee_screen_t* screen;
+    explicit PageInput (Instance& a)
+        : plugin (a.plugin), screen (static_cast<const melodee_screen_t*> (plugin->get_extension (plugin, MELODEE_SCREEN_CLAP)))
+    {
+    }
+    bool operator() (uint32_t kind, int value)
+    {
+        const melodee_screen_input_t e { kind, value, 0 };
+        return screen->input (plugin, &e);
+    }
+#endif
+};
+
 // A block that runs while a state loads, between two of the main thread's steps (as the audio thread may), hears the
 // whole load, settled, or none of it: that block and every one after it are the same, to the bit, as with the load
 // just before it or just after it. Before 0.3.9 a block after the load published its values but before it asked for
@@ -414,8 +454,7 @@ void testBlockInsideLoad (const clap_plugin_factory* hooked)
         auto run = [&] (int where, int* steps)
         {
             Instance a;
-            const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
-            auto input = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, 0 }; return screen->input (a.plugin, &e); };
+            PageInput input (a);
             if (waiting == 2) // F01 edited, and the page's Restore armed: its second push puts the factory's F01 back
             {
                 a.setup ({ { "Filter", 1 }, { "Freq Offset", -30.0 } }, 0.01);
@@ -523,8 +562,7 @@ void testBlockInsidePageEdit (const clap_plugin_factory* hooked)
     {
         Instance a;
         a.setup ({ { "Filter", 1 }, { "Freq Offset", -30.0 } }, 0.01);
-        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
-        auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, 0 }; return screen->input (a.plugin, &e); };
+        PageInput in (a);
         CHECK (in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_WHEEL, 15)); // FILTER, its Copy
         size_t at = 0;
         std::vector<float> heard;
@@ -575,8 +613,7 @@ void testBlockInsidePageEdit (const clap_plugin_factory* hooked)
     {
         Instance a;
         a.setup ({ { "Filter", 1 }, { "Freq Offset", -30.0 } }, 0.01);
-        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
-        auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, 0 }; return screen->input (a.plugin, &e); };
+        PageInput in (a);
         CHECK (in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_WHEEL, 16) && in (MELODEE_SCREEN_PUSH, 0)); // FILTER, Restore armed
         size_t at = 0;
         std::vector<float> heard;
@@ -683,8 +720,7 @@ void testState()
         // is the later filter the factory now keeps there (before 0.4.0 it emptied the slot). It is how an older
         // project takes the later filters in.
         {
-            const auto* screen = static_cast<const melodee_screen_t*> (c.plugin->get_extension (c.plugin, MELODEE_SCREEN_CLAP));
-            auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, 0 }; return screen->input (c.plugin, &e); };
+            PageInput in (c);
             CHECK (in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_WHEEL, 16) && in (MELODEE_SCREEN_PUSH, 0) && in (MELODEE_SCREEN_PUSH, 0));
             CHECK (c.value ("Cube") == 17 && c.value ("Freq Offset") == 0 && c.value ("Left Dist") == -30);
             CHECK (c.params->value_to_text (c.plugin, c.id ("Filter"), 33.0, text, sizeof (text)) && std::string (text) == "F33 Low To High");
@@ -726,8 +762,7 @@ void testState()
         {
             Instance a;
             a.setup ({ { "Filter", 60 }, { "Cube", 13 }, { "Freq Offset", 25 }, { "Right Dist", 12 }, { "Filter", 9 }, { "Sequence", 12 } }, 0.01);
-            const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
-            auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, false }; return screen->input (a.plugin, &e); };
+            PageInput in (a);
             // SEQ (two groups on), Sequence 12 empty: Add Step twice (the filter Filter picks, F09), then the first
             // step made a Halt: its choices are the filters in use (the factory's and F60), then Pause, Halt.
             CHECK (in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_STEP, 1));
@@ -1515,8 +1550,7 @@ void testPagePresses()
     auto render = [&] (bool pressed, const std::function<void (Instance&)>& before) {
         Instance a;
         a.setup ({ { "Sequence", 1 }, { "Inc Clock", 0 } }, 0.3);
-        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
-        auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, false }; return screen->input (a.plugin, &e); };
+        PageInput in (a);
         CHECK (in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_STEP, 1) && in (MELODEE_SCREEN_WHEEL, 6)); // TRIG, INC
         if (pressed)
             CHECK (in (MELODEE_SCREEN_PUSH, 0));
@@ -1575,6 +1609,7 @@ void demos (const std::string& folder)
     writeWav ((folder + "/demo-every-cube.wav").c_str(), all.l, all.r, 48000);
 }
 
+#if ! CORTEX_SP16
 // Melodee's screen: the page draws, follows the sound while it plays and the knobs while it does not, moves its title
 // for 4 s after it opens, an input or the sound stopping and then rests it, asking for no paints, answers the wheel
 // (filters), Push (views) and Minus / Plus (groups), edits, copies and
@@ -1912,6 +1947,26 @@ void testFxStrip (const std::string& folder)
     screen->controls (a.plugin, ids);
     CHECK (ids[0] == a.id ("Filter") && ids[1] == a.id ("Cube"));
 }
+#else
+// Nothing that only Melodee's screen uses is in the SP-16 build: not its extension, its page's text or a pad map. The
+// plug-in never looks for that screen either.
+void testSp16Only (const char* path)
+{
+    Instance a;
+    CHECK (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP) == nullptr && ! melodeeAsked);
+    std::string bytes;
+    if (std::FILE* f = std::fopen (path, "rb"))
+    {
+        char part[4096];
+        while (const size_t got = std::fread (part, 1, sizeof (part), f))
+            bytes.append (part, got);
+        std::fclose (f);
+    }
+    CHECK (bytes.find ("org.sixteen.screen/2") != std::string::npos);
+    for (const char* text : { "melodee.screen", "sample.screen", "pad_layout", "TURN K1", "WHEEL  ROW", "PUSH TO EDIT" })
+        CHECK (bytes.find (text) == std::string::npos);
+}
+#endif
 } // namespace
 
 // The latency and tail the plug-in reports (measured in tests/engine.cpp), an absurd rate refused at activate,
@@ -2698,8 +2753,12 @@ int main (int argc, char** argv)
     testPagePresses();
     testLatencyTailAndSleep();
     demos (folder);
+#if CORTEX_SP16
+    testSp16Only (argv[1]);
+#else
     testScreen (folder);
     testFxStrip (folder);
+#endif
     testSixteenScreen (folder);
     testSixteenPresetCaption();
     testSixteenScreenV2AndRemoteControls ();

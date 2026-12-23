@@ -6,7 +6,9 @@
 #include "params.h"
 #include "presets.h"
 #include "screen.h"
+#if ! CORTEX_SP16
 #include "melodee_screen.h"
+#endif
 #include "screen_sp16.h"
 #include <memory>
 
@@ -71,9 +73,11 @@ struct Plugin
     std::atomic<bool> redraw16Pending { false };
     std::atomic<bool> sp16Open { false };
     std::atomic<bool> sp16Moving { true };
-    // Melodee's screen (melodee_screen.h): the page, what the audio thread tells it, the values it changed (told to
-    // the host from the next process or flush, a bit a row) and whether an input asked for a paint now.
-    const melodee_screen_host_t* hostScreen = nullptr;
+#if ! CORTEX_SP16
+    const melodee_screen_host_t* hostScreen = nullptr; // Melodee's screen (melodee_screen.h)
+#endif
+    // The page, what the audio thread tells it, the values it changed (told to the host from the next process or
+    // flush, a bit a row) and whether an input asked for a paint now.
     Feed feed;
     Commands commands;
     Screen screen { values, feed, bank, commands };
@@ -142,8 +146,10 @@ void invalidatePage (Plugin& p)
 {
     p.paintAsked.store (true, std::memory_order_release);
     p.sp16Moving.store (true, std::memory_order_relaxed);
+#if ! CORTEX_SP16
     if (p.hostScreen != nullptr)
         p.hostScreen->redraw (p.host, 0);
+#endif
     if (p.sp16Open.load (std::memory_order_relaxed))
         askRedraw16 (p);
 }
@@ -706,7 +712,9 @@ bool pluginInit (const clap_plugin* plugin)
     showFilter (p, editSlot (p), true); // not processing yet: this thread is the only one
     p.outgoing.store (0, std::memory_order_relaxed); // nothing to tell: the host reads the values as they are
     p.hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS));
+#if ! CORTEX_SP16
     p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
+#endif
     p.hostRemote = static_cast<const clap_host_remote_controls_t*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS));
     if (p.hostRemote == nullptr)
         p.hostRemote = static_cast<const clap_host_remote_controls_t*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS_COMPAT));
@@ -1092,14 +1100,20 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     p.feed.frames.fetch_add (frames, std::memory_order_release);
     p.commands.tick (frames);
     const bool spOpen = p.sp16Open.load (std::memory_order_relaxed);
+#if CORTEX_SP16
+    if (spOpen)
+#else
     if (p.hostScreen != nullptr || spOpen)
+#endif
     {
         p.sincePaint += frames;
         if (p.sincePaint >= (uint32_t) (p.engine.sampleRate() * 0.025f))
         {
             p.sincePaint = 0;
+#if ! CORTEX_SP16
             if (p.hostScreen != nullptr)
                 p.hostScreen->redraw (p.host, 0);
+#endif
             if (spOpen)
                 askRedraw16 (p);
         }
@@ -1107,8 +1121,10 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     return CLAP_PROCESS_CONTINUE;
 }
 
-// Melodee's screen ---------------------------------------------------------------------------------------------
+// The screens ---------------------------------------------------------------------------------------------------
 
+#if ! CORTEX_SP16
+// Melodee's: the page drawn, the paints it asks for.
 hdui::Host hostOf (const melodee_screen_frame_t* c)
 {
     hdui::Host h;
@@ -1156,6 +1172,7 @@ bool screenDraw (const void* plugin, const melodee_screen_frame_t* c)
         p.hostScreen->redraw (p.host, 0);
     return drew;
 }
+#endif
 
 // A page input is done writing (it began with beginMain, before the page read it): a block takes the bank, if it
 // moved, with the values. Not processing, the sound takes the bank now.
@@ -1168,6 +1185,7 @@ void endPage (Plugin& p, uint32_t count, uint32_t bankBefore)
         takeBankNow (p);
 }
 
+#if ! CORTEX_SP16
 void applyScreenEdits (Plugin& p, const hdui::Edits& edits, bool used, uint32_t commandsBefore, uint32_t count, uint32_t bankBefore)
 {
     bool changed = false;
@@ -1225,6 +1243,7 @@ void screenControls (const void* plugin, uint32_t ids[3])
     for (int k = 0; k < 3; ++k)
         ids[k] = chosen[k] == hdui::noParam ? MELODEE_SCREEN_NO_CONTROL : chosen[k];
 }
+#endif
 
 // sp16plugins screen (org.sixteen.screen/2 and /1), remote-controls (SPEC 6.2), and optional timer-support.
 
@@ -1331,9 +1350,12 @@ void applySp16Edits (Plugin& p, const uint32_t nextIds[2], int nextCount, const 
         p.paintAsked.store (true, std::memory_order_release);
         p.sp16Moving.store (true, std::memory_order_relaxed);
     }
+#if ! CORTEX_SP16
     if (p.hostScreen != nullptr)
         p.hostScreen->redraw (p.host, (changed || command) ? MELODEE_SCREEN_RUN : 0);
-    else if ((changed || command || gestureChanged) && p.host != nullptr && p.host->request_process != nullptr)
+    else
+#endif
+    if ((changed || command || gestureChanged) && p.host != nullptr && p.host->request_process != nullptr)
         p.host->request_process (p.host);
     if (used && p.sp16Open.load (std::memory_order_relaxed))
         askRedraw16 (p);
@@ -1500,7 +1522,7 @@ bool spTouchCommon (const void* plugin, int32_t phase, int32_t x, int32_t y, boo
     const int nextCount = p.sp16Editor->activeDragParams (nextIds);
     applySp16Edits (p, nextIds, nextCount, edits, used, before, count, bankBefore);
     if (suggest)
-        suggestSp16Page (p, prevPage);
+        suggestSp16Page (p, prevPage, phase == SIXTEEN_TOUCH_DOWN && sp16::Editor::onTab (x, y));
     return used;
 }
 
@@ -1519,7 +1541,7 @@ bool spTurnCommon (const void* plugin, int32_t delta, bool suggest)
     const int nextCount = p.sp16Editor ? p.sp16Editor->activeDragParams (nextIds) : 0;
     applySp16Edits (p, nextIds, nextCount, edits, used, commandsBefore, count, bankBefore);
     if (suggest)
-        suggestSp16Page (p, prevPage, phase == SIXTEEN_TOUCH_DOWN && sp16::Editor::onTab (x, y));
+        suggestSp16Page (p, prevPage);
     return used;
 }
 
@@ -1603,13 +1625,17 @@ bool spKnobs (const void* plugin, uint32_t* ids, char* tab)
 }
 
 const sixteen_plugin_screen_v1_t spExtension { nullptr, spV1Close, spDraw, spTouch, spTurn, spPush, spKnobs };
+#if ! CORTEX_SP16
 const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls };
+#endif
 
 const void* pluginExtension (const clap_plugin*, const char* id)
 {
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &spV2Extension;
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &spExtension;
+#if ! CORTEX_SP16
     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
+#endif
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0)
         return &remoteControlsExtension;

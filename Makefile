@@ -84,7 +84,8 @@ clean:
 
 # SP-16 device build with the freesp16 toolchain. The desktop host loads the regular Linux build.
 SP16_CXX ?= arm-linux-gnueabi-g++
-SP16_FLAGS := $(filter-out -mcpu=cortex-a55,$(CXXFLAGS)) -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp
+# CORTEX_SP16 leaves out what only Melodee's screen uses: its extension and the page drawn for it (src/ui/page.h).
+SP16_FLAGS := $(filter-out -mcpu=cortex-a55,$(CXXFLAGS)) -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -DCORTEX_SP16=1
 SP16_RUN := qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
 .PHONY: sp16
 sp16: $(OUT)/sp16/CortexFilter.clap
@@ -106,7 +107,7 @@ $(OUT)/sp16/test/CortexFilter-loadhook.clap: $(SOURCES) $(HEADERS) src/exports.m
 .PHONY: sp16-test sp16-fingerprint sp16-fingerprint-update
 $(OUT)/sp16/host: tests/host.cpp tests/fpmode.h tests/wav.h tests/png.h tests/signal.h $(HEADERS) Makefile
 	@mkdir -p $(@D)
-	$(SP16_CXX) $(TESTFLAGS) -Wno-psabi tests/host.cpp -static-libstdc++ -static-libgcc -ldl -o $@
+	$(SP16_CXX) $(TESTFLAGS) -DCORTEX_SP16=1 -Wno-psabi tests/host.cpp -static-libstdc++ -static-libgcc -ldl -o $@
 $(OUT)/sp16/parity: tests/sp16_parity.cpp tests/fpmode.h tests/signal.h $(HEADERS) Makefile
 	@mkdir -p $(@D)
 	$(SP16_CXX) $(filter-out -fvisibility=hidden -fPIC,$(SP16_FLAGS)) -Wno-psabi tests/sp16_parity.cpp -static-libstdc++ -static-libgcc -o $@

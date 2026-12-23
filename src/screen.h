@@ -415,6 +415,7 @@ public:
 protected:
     int groupCount() const override { return (int) (sizeof (groupList) / sizeof (groupList[0])); }
     const hdui::Group& groupAt (int i) const override { return groupList[i]; }
+#if ! CORTEX_SP16
     void drawTitle (hdui::Raster& r, const hdui::Host& h) const override
     {
         for (int y = 0; y < wordmark::height; ++y)
@@ -444,6 +445,7 @@ protected:
     }
 
     bool tallCustom() const override { return true; }
+#endif
     bool customEditing() const override { return groupIndex() == seqGroup && editingStep; }
 
     float value (uint32_t id) const { return values[paramIndex (id)].load (std::memory_order_relaxed); }
@@ -541,6 +543,7 @@ protected:
         return false;
     }
 
+#if ! CORTEX_SP16
     void customKnobs (int group, uint32_t ids[3]) const override
     {
         if (group == seqGroup)
@@ -611,6 +614,7 @@ protected:
         drawWaterfall (r, h, x + 158, y + height - 12);
         drawReadouts (r, h, x + 4, y + 1);
     }
+#endif
 
 private:
     const std::atomic<float>* values;
