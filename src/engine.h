@@ -174,6 +174,9 @@ inline Whole wholeCycles (double cycles)
 }
 
 // The LFO's value (-1..1) `cycles` cycles from its start, for axis 0-2 (the random shapes draw per axis).
+#if CORTEX_SP16
+__attribute__ ((noinline)) // a call: laid into tick(), its constants cost every control step, also with no LFO
+#endif
 inline float lfoValue (Shape shape, double cycles, uint32_t axis)
 {
     const Whole cycle = wholeCycles (cycles);
@@ -1039,6 +1042,9 @@ private:
             designAs<false> (cube, p, emphasisNow, rateConstants, into);
     }
 
+#if CORTEX_SP16
+    __attribute__ ((aligned (8192))) // where it meets the other functions least in the instruction cache (AGENTS.md)
+#endif
     void tick()
     {
         untilTick = controlFrames;

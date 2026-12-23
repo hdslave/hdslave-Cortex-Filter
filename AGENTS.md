@@ -128,6 +128,12 @@ multiply-add.
   cache's reach (8 KiB a way), and what runs every time is a small part of them. A branch for a filter change, a
   load or a broken number is written `if CORTEX_SELDOM (...)`, so its code is laid away from that part. It changes
   no number. Do not run two `tools/sp16-audio.sh` or mutant runs at once: they share `build/sp16-audio/run`.
+- **Check the layout when code comes or goes, the page's too.** In the SP-16 build `lfoValue` stays a call and `tick`
+  starts on 8 KiB, a way of the instruction cache. With the MPC's page out (0.4.3) GCC laid `lfoValue` into `tick`,
+  about 500 instructions more in every callback. Where the functions land decides how often their lines push each
+  other out: of the five places tried this one had the fewest such misses, in no scene more than 0.4.2.
+  `tools/sp16-audio.sh OLD.clap NEW.clap` shows both: the instructions, and "code misses, the plug-in alone in the
+  cache".
 - **The MPC plays this code too.** Only what sits behind `CORTEX_NEON32` is the unit's alone. The design into the
   lanes, the cube table's order and the hints compile for the MPC as well: `tests/fingerprint.txt` holds its sound,
   but its object and its block's cost change. After a change here run `./build.sh` and `tools/bench.sh` too, and
