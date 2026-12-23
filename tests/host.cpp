@@ -1466,10 +1466,12 @@ void testIdleGate()
                     out[a == &gated] = hosted (*a, in, [] (uint64_t) -> SongAt { return { false, 0.0 }; }, a == &gated ? &gate : nullptr, &skipped,
                                               { { s (18.0), a->id (c.turned), c.to } });
                 }
-                const float apart = maxDifference (out[0], out[1], 0);
-                if (apart != 0.0f || skipped == 0)
-                    std::printf ("  %s: %g apart from it run every block (%d blocks asleep)\n", c.what, (double) apart, skipped);
-                CHECK (apart == 0.0f && skipped > 0);
+                // Asleep, it plays zeros; run every block, the filter may still be ringing down to its flushed zero (near
+                // 1e-36 in the sanitizers' -O1 build). From the change on they are the same to the bit.
+                const float apart = maxDifference (out[0], out[1], 0), after = maxDifference (out[0], out[1], (size_t) s (18.0) + 4096);
+                if (apart > 1e-30f || after != 0.0f || skipped == 0)
+                    std::printf ("  %s: %g apart from it run every block, %g after the change (%d blocks asleep)\n", c.what, (double) apart, (double) after, skipped);
+                CHECK (apart <= 1e-30f && after == 0.0f && skipped > 0);
             }
     }
 
