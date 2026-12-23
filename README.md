@@ -521,7 +521,7 @@ instruction a cycle):
 | The same with the filter's distortion on both sides | about 151,000 | 3.1 % |
 | The same distorted, Acid Steps stepping every sixteenth | about 88,000 | 1.8 % |
 | Typical: a five-band cube moved by the LFO | about 55,000 | 1.1 % |
-| Standing still | about 39,000 | 0.8 % |
+| Standing still | about 39,400 | 0.8 % |
 
 On the SP-16 build, reusing identical band settings and skipping the distortion curve when both channels are within
 its linear range reduced average instructions per 128-frame block by 1.9% with a slow LFO, 3.8% in the moving

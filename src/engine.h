@@ -544,9 +544,11 @@ public:
             else
                 distorting ? runBands<false, true> (l, r, outL, outR, run) : runBands<false, false> (l, r, outL, outR, run);
             if CORTEX_SELDOM (keyed)
+            {
                 env = fromKey;
-            if (keyL != nullptr) keyL += run;
-            if (keyR != nullptr) keyR += run;
+                if (keyL != nullptr) keyL += run;
+                if (keyR != nullptr) keyR += run;
+            }
             if (inL != nullptr) inL += run;
             if (inR != nullptr) inR += run;
             outL += run;
