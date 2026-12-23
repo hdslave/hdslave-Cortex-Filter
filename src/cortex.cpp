@@ -7,6 +7,7 @@
 #include "presets.h"
 #include "screen.h"
 #include "melodee_screen.h"
+#include "mpc_host.h"
 #include "screen_sp16.h"
 #include <memory>
 
@@ -74,6 +75,7 @@ struct Plugin
     // Melodee's screen (melodee_screen.h): the page, what the audio thread tells it, the values it changed (told to
     // the host from the next process or flush, a bit a row) and whether an input asked for a paint now.
     const melodee_screen_host_t* hostScreen = nullptr;
+    PageKeys keys;
     Feed feed;
     Commands commands;
     Screen screen { values, feed, bank, commands };
@@ -228,7 +230,8 @@ bool paramsInfo (const clap_plugin*, uint32_t index, clap_param_info* info)
     *info = {};
     info->id = p.id;
     info->flags = CLAP_PARAM_IS_AUTOMATABLE | (p.kind != Kind::continuous ? (uint32_t) CLAP_PARAM_IS_STEPPED : 0u)
-                | (p.kind == Kind::choice ? (uint32_t) CLAP_PARAM_IS_ENUM : 0u);
+                | (p.kind == Kind::choice ? (uint32_t) CLAP_PARAM_IS_ENUM : 0u)
+                | (p.id == ParamId::envSource && ! hasSidechain ? (uint32_t) CLAP_PARAM_IS_HIDDEN : 0u);
     std::snprintf (info->name, sizeof (info->name), "%s", p.name);
     std::snprintf (info->module, sizeof (info->module), "%s", p.module);
     info->min_value = p.min;
@@ -519,12 +522,21 @@ void setAll (Plugin& p, const float* values, Bank bank)
 bool stateSave (const clap_plugin* plugin, const clap_ostream* stream)
 {
     auto& p = of (plugin);
-    const uint32_t header[2] = { stateVersion, paramCount };
+    // Env Source is left out at Input, its default, which is what a state without it loads as: a project from before
+    // it saves again to the very bytes.
+    float values[paramCount];
+    for (uint32_t i = 0; i < paramCount; ++i)
+        values[i] = p.values[i].load (std::memory_order_relaxed);
+    const uint32_t source = (uint32_t) paramIndex (ParamId::envSource);
+    const bool told = values[source] != paramTable[source].def;
+    const uint32_t header[2] = { stateVersion, paramCount - (told ? 0u : 1u) };
     if (! writeAll (stream, stateTag, 4) || ! writeAll (stream, header, sizeof (header)))
         return false;
     for (uint32_t i = 0; i < paramCount; ++i)
     {
-        const struct { uint32_t id; float value; } pair { paramTable[i].id, p.values[i].load (std::memory_order_relaxed) };
+        if (i == source && ! told)
+            continue;
+        const struct { uint32_t id; float value; } pair { paramTable[i].id, values[i] };
         if (! writeAll (stream, &pair, sizeof (pair)))
             return false;
     }
@@ -666,19 +678,20 @@ bool presetFromLocation (const clap_plugin* plugin, uint32_t kind, const char*, 
 
 const clap_plugin_preset_load presetExtension { presetFromLocation };
 
-// Ports: one stereo in, one stereo out, which may be the same buffers. A mono input is heard on both sides.
-uint32_t audioCount (const clap_plugin*, bool) { return 1; }
+// Ports: one stereo in, one stereo out, which may be the same buffers, and a stereo sidechain in, which only the
+// envelope hears (Env Source). A mono input is heard on both sides.
+uint32_t audioCount (const clap_plugin*, bool input) { return input && hasSidechain ? 2 : 1; }
 bool audioGet (const clap_plugin*, uint32_t index, bool input, clap_audio_port_info* info)
 {
-    if (index != 0)
+    if (index >= audioCount (nullptr, input))
         return false;
     *info = {};
-    info->id = 0;
-    std::snprintf (info->name, sizeof (info->name), "%s", input ? "In" : "Out");
-    info->flags = CLAP_AUDIO_PORT_IS_MAIN;
+    info->id = index;
+    std::snprintf (info->name, sizeof (info->name), "%s", index != 0 ? "Sidechain" : input ? "In" : "Out");
+    info->flags = index == 0 ? (uint32_t) CLAP_AUDIO_PORT_IS_MAIN : 0u;
     info->channel_count = 2;
     info->port_type = CLAP_PORT_STEREO;
-    info->in_place_pair = 0;
+    info->in_place_pair = index == 0 ? 0 : CLAP_INVALID_ID;
     return true;
 }
 const clap_plugin_audio_ports audioExtension { audioCount, audioGet };
@@ -706,7 +719,8 @@ bool pluginInit (const clap_plugin* plugin)
     showFilter (p, editSlot (p), true); // not processing yet: this thread is the only one
     p.outgoing.store (0, std::memory_order_relaxed); // nothing to tell: the host reads the values as they are
     p.hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS));
-    p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
+    p.hostScreen = static_cast<const melodee_screen_host_t*> (screenHostOf (p.host));
+    p.keys.find (p.host);
     p.hostRemote = static_cast<const clap_host_remote_controls_t*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS));
     if (p.hostRemote == nullptr)
         p.hostRemote = static_cast<const clap_host_remote_controls_t*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS_COMPAT));
@@ -811,9 +825,10 @@ Engine::SongNow songOf (const clap_event_transport* t)
 
 // hdslaveOS's idle gate (src/melodee/plugin/idle_gate.h, as plugin_rack.cpp runs it): an effect sleeps once its input
 // and output have been under -100 dB for half a second or the tail it reports, at most 10 s; this one's tail makes it
-// 10 s. Its count restarts before a block run for something waiting (the plug-in's request_process or request_flush,
-// a value set for it, the transport started, stopped or moved by more than a 64th note from where the last block led)
-// or with sound in its input; after the block, at sound in its output; and any wake from a sleep restarts it (a full
+// 10 s. (From Melodee 1.0.4 on without that limit: 11 s here. A sleep there is still past 10 s, so it is told; a
+// bypass begun in the eleventh second is taken for one.) Its count restarts before a block run for something waiting
+// (the plug-in's request_process or request_flush, a value set for it, the transport started, stopped or moved by
+// more than a 64th note from where the last block led) or with sound in its input; after the block, at sound in its output; and any wake from a sleep restarts it (a full
 // count runs a block only for one of those). pluginProcess follows it so, from what reaches the plug-in. The host's
 // MIDI for it (silence()'s CC 120/123) and a Stop and a Play taken inside one block restart it unseen: a gap begun
 // within 10 s of one may be taken for a sleep.
@@ -874,6 +889,14 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     {
         inL = process->audio_inputs[0].data32[0];
         inR = process->audio_inputs[0].channel_count > 1 ? process->audio_inputs[0].data32[1] : nullptr;
+    }
+    const float* keyL = nullptr; // the sidechain, if the host gives one
+    const float* keyR = nullptr;
+    if (hasSidechain && process->audio_inputs_count >= 2 && process->audio_inputs[1].channel_count >= 1
+        && process->audio_inputs[1].data32 != nullptr)
+    {
+        keyL = process->audio_inputs[1].data32[0];
+        keyR = process->audio_inputs[1].channel_count > 1 ? process->audio_inputs[1].data32[1] : nullptr;
     }
 
     // What the main thread wrote (a state loaded while playing, a preset, the page): values, and the bank when it moved.
@@ -1046,7 +1069,8 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         if (next < count)
             until = std::min<uint32_t> (frames, std::max<uint32_t> (in->get (in, next)->time, done + 1));
         p.engine.render (inL != nullptr ? inL + done : nullptr, inR != nullptr ? inR + done : nullptr, left + done,
-                         right != nullptr ? right + done : nullptr, until - done);
+                         right != nullptr ? right + done : nullptr, until - done,
+                         keyL != nullptr ? keyL + done : nullptr, keyR != nullptr ? keyR + done : nullptr);
         done = until;
     }
     for (; next < count; ++next) // events stamped past the block (a host's mistake): applied at its end
@@ -1154,6 +1178,7 @@ bool screenDraw (const void* plugin, const melodee_screen_frame_t* c)
     // again, a knob, the transport).
     if (p.screen.moving (h) && p.hostScreen != nullptr)
         p.hostScreen->redraw (p.host, 0);
+    p.keys.offer (p.host, p.screen.takes());
     return drew;
 }
 
@@ -1206,15 +1231,18 @@ void applyScreenEdits (Plugin& p, const hdui::Edits& edits, bool used, uint32_t 
 
 bool screenInput (const void* plugin, const melodee_screen_input_t* e)
 {
-    if (plugin == nullptr || e == nullptr || e->kind > MELODEE_SCREEN_STEP)
+    if (plugin == nullptr || e == nullptr || e->kind > SAMPLE_SCREEN_ERASE)
         return false;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
+    if (e->kind > SAMPLE_SCREEN_STEP && ! p.keys.takes (p.screen.takes(), e->kind))
+        return false;
     p.inputSeen.store (true, std::memory_order_release); // wakes the page, even an input it has no use for
     hdui::Edits edits;
     const uint32_t commandsBefore = p.commands.count();
     const uint32_t count = beginMain (p), bankBefore = p.bank.changes(); // the page may edit the bank (filters, sequences)
     const bool used = p.screen.input ((hdui::Key) e->kind, e->value, e->shift, edits);
     applyScreenEdits (p, edits, used, commandsBefore, count, bankBefore);
+    p.keys.offer (p.host, p.screen.takes());
     return used;
 }
 
@@ -1607,7 +1635,8 @@ const void* pluginExtension (const clap_plugin*, const char* id)
 {
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &spV2Extension;
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &spExtension;
-    if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
+    // The Sample Plugin SDK's ID for the same table, for a host that knows only that one.
+    if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0 || std::strcmp (id, SAMPLE_SCREEN_CLAP) == 0) return &screenExtension;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0)
         return &remoteControlsExtension;

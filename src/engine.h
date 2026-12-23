@@ -333,6 +333,7 @@ public:
             case decClock: setClock (1, clockIndexOf (v, clockBeats)); return;
             case resetClock: setClock (2, clockIndexOf (v, resetBeats)); return;
             case envTrigger: envTrigMode = std::clamp ((int) v, 0, 3); return;
+            case envSource: keyed = hasSidechain && v >= 0.5f; return;
             case trigLevel: trigLevelDb = v; return;
             case trigInc: gate (0, v); return;
             case trigDec: gate (1, v); return;
@@ -512,10 +513,14 @@ public:
 
     // `n` frames of the input (either side may be null: silence) to the output (outR may be null). In and out may be
     // the same buffers.
-    void render (const float* inL, const float* inR, float* outL, float* outR, uint32_t n)
+    // `keyL` and `keyR` are the sidechain (either may be null: silence; one alone keys both sides).
+    void render (const float* inL, const float* inR, float* outL, float* outR, uint32_t n, const float* keyL = nullptr,
+                 const float* keyR = nullptr)
     {
         if (inL == nullptr)
             inL = inR;
+        if (keyL == nullptr)
+            keyL = keyR;
         while (n > 0)
         {
             if (untilTick == 0)
@@ -523,6 +528,12 @@ public:
             const uint32_t run = std::min (n, untilTick);
             const float* l = inL != nullptr ? inL : silence; // no input: a control step of silence
             const float* r = inR != nullptr ? inR : l;
+            // Keyed, the step's envelope comes from the sidechain, worked out before any output is written (the
+            // output may be the input). The loops below follow the input as ever and what they make of it is dropped:
+            // nothing reads the envelope inside a step. While nothing uses the envelope at all it is held at 0, not
+            // followed: the host may then put the effect to sleep with the key still playing, and the key as it was
+            // before a sleep must not be what a depth or a trigger turned on after it hears.
+            const float fromKey = keyed && keyUsed() ? followKey (keyL, keyR, run) : 0.0f;
 #if CORTEX_NEON32
             if (asNeon)
                 runStep (l, r, outL, outR, run);
@@ -532,6 +543,10 @@ public:
                 distorting ? runBands<true, true> (l, r, outL, outR, run) : runBands<true, false> (l, r, outL, outR, run);
             else
                 distorting ? runBands<false, true> (l, r, outL, outR, run) : runBands<false, false> (l, r, outL, outR, run);
+            if CORTEX_SELDOM (keyed)
+                env = fromKey;
+            if (keyL != nullptr) keyL += run;
+            if (keyR != nullptr) keyR += run;
             if (inL != nullptr) inL += run;
             if (inR != nullptr) inR += run;
             outL += run;
@@ -583,11 +598,13 @@ public:
 
     // A clocked sequence can switch filters during silence. Keep processing so the selected filter and its
     // fades are current at the first returning input sample, even if the host has no steady clock.
-    // The follower also needs every frame while its decay can still affect the sound or re-arm a trigger.
+    // The follower also needs every frame while its decay can still affect the sound or re-arm a trigger; keyed, every
+    // frame while anything uses it: a host puts an effect to sleep by its own input's silence, whatever the sidechain
+    // plays.
     bool keepAwake() const
     {
         return (songPlaying && sequencing() && (clock[0] != 0 || clock[1] != 0 || clock[2] != 0))
-            || (envRead() && (env > envRest * envGainNow || envNorm != 0.0f));
+            || (keyed ? keyUsed() : envRead() && (env > envRest * envGainNow || envNorm != 0.0f));
     }
     static constexpr float envRest = 1e-5f;
 
@@ -605,6 +622,7 @@ private:
     // The sequencer's: Filter, Sequence, the clocks (Inc, Dec, Reset: an index into their lengths), the envelope's
     // trigger, and the Inc / Dec / Reset gates.
     int manualSlot = 1, sequenceParam = 0, clock[3] = { 7, 0, 0 }, envTrigMode = 0;
+    bool keyed = false; // Env Source: the envelope follows the sidechain
     float trigLevelDb = -18.0f;
     bool gateHigh[3] = {};
 
@@ -767,12 +785,32 @@ private:
     // The filter to hear: the sequence's while it runs and has loaded one, else the Filter parameter's.
     int targetSlot() const { return seq.on (store) && seq.filter > 0 ? seq.filter : manualSlot; }
 
+    // The envelope after `n` more frames of the sidechain: the loops' own follower, on the key.
+    float followKey (const float* l, const float* r, uint32_t n) const
+    {
+        const float eg = envGainNow, attack = attackCoef, release = releaseCoef;
+        float follow = env;
+        if (l == nullptr)
+            l = silence;
+        if (r == nullptr)
+            r = l;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const float level = std::max (std::fabs (l[i]), std::fabs (r[i])) * eg;
+            follow += (level > follow ? attack : release) * (level - follow);
+        }
+        return follow;
+    }
+
     // Whether anything reads the envelope follower: a depth on an axis (or one still gliding to 0), or Env Trigger.
-    bool envRead() const
+    bool envRead() const { return envMoves() || envTrigMode != 0; }
+    bool envMoves() const
     {
         return envDepthNow[0] != 0.0f || envDepthNow[1] != 0.0f || envDepthNow[2] != 0.0f || envDepth[0] != 0.0f
-            || envDepth[1] != 0.0f || envDepth[2] != 0.0f || envTrigMode != 0;
+            || envDepth[1] != 0.0f || envDepth[2] != 0.0f;
     }
+    // Keyed, whether what it reads can be heard: Env Trigger only with a sequence to step.
+    bool keyUsed() const { return envMoves() || (envTrigMode != 0 && sequencing()); }
 
     // A glide's step; it lands on its value once close (or once a step is too small to move it in a float).
     static float glideTo (float now, float to, float coef)

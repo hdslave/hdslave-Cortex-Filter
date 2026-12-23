@@ -173,7 +173,7 @@ struct Host
     bool shift = false, playing = false;
 };
 
-enum class Key : uint8_t { wheel = 0, push = 1, nudge = 2 }; // as MELODEE_SCREEN_WHEEL, _PUSH, _STEP
+enum class Key : uint8_t { wheel = 0, push = 1, nudge = 2, mute = 3, erase = 4 }; // as SAMPLE_SCREEN_WHEEL, _PUSH, _STEP, _MUTE, _ERASE
 
 // What an input did: parameters set (plain values) and buttons pressed.
 struct Edits

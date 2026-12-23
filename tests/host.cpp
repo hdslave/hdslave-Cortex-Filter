@@ -10,6 +10,7 @@
 #include "signal.h"
 #include "wav.h"
 #include "../src/melodee_screen.h"
+#include "../src/sample_screen.h"
 #include <sixteen/screen.h>
 #include <sixteen/screen-v1.h>
 #include "../src/filters.h"
@@ -53,8 +54,13 @@ std::function<void (int)> loadPoint;
 struct LoadHook { void (*point) (const clap_host*, int step); };
 const LoadHook loadHook { [] (const clap_host*, int step) { if (loadPoint) loadPoint (step); } };
 
+// A host with the MPC's printed keys to hand over (sample_screen.h), while testPageKeys plays one.
+bool mpcHost = false;
+uint32_t pageKeys = 0;
 const void* hostExtension (const clap_host*, const char* id)
 {
+    static const sample_screen_host_2_t mpc { [] (const void*, uint32_t) {}, [] (const void*, uint32_t keys) { pageKeys = keys; }, nullptr };
+    if (mpcHost && std::strcmp (id, SAMPLE_SCREEN_CLAP_HOST_2) == 0) return &mpc;
     if (std::strcmp (id, "hdslave.test.load-point") == 0) return &loadHook;
     static const clap_host_log log { [] (const clap_host*, clap_log_severity s, const char* m) { std::printf ("  [plug-in log %d] %s\n", (int) s, m); } };
     static const clap_host_params params { [] (const clap_host*, clap_param_rescan_flags f) { rescans += (f & CLAP_PARAM_RESCAN_VALUES) != 0; },
@@ -202,6 +208,7 @@ struct Instance
 
     // `in` through the plug-in in blocks of `block`, with `changes` at their frames, the song playing at 120 bpm from
     // where the last render ended. `inChannels` 0: no input port's buffers at all; 1: a mono input.
+    const Stereo* key = nullptr; // the sidechain of the runs to come, from each one's first frame (null: the host gives no port)
     Stereo run (const Stereo& in, uint32_t block, const std::vector<Change>& changes = {}, int inChannels = 2, OutEvents* out = nullptr, bool playing = true)
     {
         const size_t frames = in.l.size();
@@ -222,15 +229,20 @@ struct Instance
             std::stable_sort (e.list.begin(), e.list.end(), [] (const auto& a, const auto& b) { return a.header.time < b.header.time; });
             float* ins[2] = { const_cast<float*> (in.l.data()) + at, const_cast<float*> (in.r.data()) + at };
             float* outs[2] = { o.l.data() + at, o.r.data() + at };
-            clap_audio_buffer input {}, output {};
+            clap_audio_buffer inputs[2] {}, output {};
+            auto& input = inputs[0];
             input.data32 = ins, input.channel_count = (uint32_t) inChannels;
+            float* keys[2] = {};
+            if (key != nullptr)
+                keys[0] = const_cast<float*> (key->l.data()) + at, keys[1] = const_cast<float*> (key->r.data()) + at;
+            inputs[1].data32 = keys, inputs[1].channel_count = 2;
             output.data32 = outs, output.channel_count = 2;
             clap_process p {};
             p.steady_time = (int64_t) (played + at);
             p.frames_count = n;
             p.transport = &tr;
             p.audio_inputs = inChannels > 0 ? &input : nullptr;
-            p.audio_inputs_count = inChannels > 0 ? 1 : 0;
+            p.audio_inputs_count = inChannels > 0 ? (key != nullptr ? 2 : 1) : 0;
             p.audio_outputs = &output;
             p.audio_outputs_count = 1;
             p.in_events = &e.in;
@@ -293,13 +305,23 @@ void testDescription()
     CHECK (effect && filter && stereo && ! instrument);
     Instance a;
     const auto* ports = static_cast<const clap_plugin_audio_ports*> (a.plugin->get_extension (a.plugin, CLAP_EXT_AUDIO_PORTS));
+    const bool sidechain = ports != nullptr && ports->count (a.plugin, true) == 2; // the SP-16 build has none
+#if defined(__arm__)
     CHECK (ports != nullptr && ports->count (a.plugin, true) == 1 && ports->count (a.plugin, false) == 1);
+#else
+    CHECK (sidechain && ports->count (a.plugin, false) == 1);
+#endif
     for (bool input : { true, false })
     {
         clap_audio_port_info info {};
         CHECK (ports->get (a.plugin, 0, input, &info) && info.channel_count == 2 && (info.flags & CLAP_AUDIO_PORT_IS_MAIN)
                && std::string (info.port_type) == CLAP_PORT_STEREO);
-        CHECK (! ports->get (a.plugin, 1, input, &info));
+        const clap_id main = info.id;
+        CHECK (ports->get (a.plugin, 1, input, &info) == (input && sidechain));
+        if (input && sidechain)
+            CHECK (info.id != main && info.channel_count == 2 && ! (info.flags & CLAP_AUDIO_PORT_IS_MAIN)
+                   && std::string (info.port_type) == CLAP_PORT_STEREO && info.in_place_pair == CLAP_INVALID_ID);
+        CHECK (! ports->get (a.plugin, 2, input, &info));
     }
     CHECK (a.plugin->get_extension (a.plugin, CLAP_EXT_NOTE_PORTS) == nullptr);
     CHECK (factory->create_plugin (factory, &host, "com.example.other") == nullptr);
@@ -378,6 +400,134 @@ struct Memory
         return (int64_t) n;
     } };
 };
+
+// The sidechain: heard by the envelope alone, and only with Env Source at Sidechain.
+void testSidechain()
+{
+#if ! defined(__arm__)
+    const auto same = [] (const Stereo& a, const Stereo& b) { return a.l == b.l && a.r == b.r; };
+    const Stereo in = whiteNoise (48000, 0.4f, 11), quiet { std::vector<float> (48000, 0.0f), std::vector<float> (48000, 0.0f) };
+    Stereo beat = whiteNoise (48000, 0.9f, 12); // four hits of 30 ms
+    for (size_t i = 0; i < beat.l.size(); ++i)
+        if (i % 12000 >= 1440)
+            beat.l[i] = beat.r[i] = 0.0f;
+    // One stretch of sound from a fresh instance with the envelope wide on Freq and Morph.
+    const auto play = [&] (double source, const Stereo* key, const Stereo& sound, uint32_t block, std::vector<std::pair<std::string, double>> more = {}) {
+        Instance a;
+        CHECK (a.value ("Env Source") == 0.0); // a project from before it, too: the input
+        std::vector<std::pair<std::string, double>> values { { "Freq", 0.2 }, { "Env > Freq", 0.7 }, { "Env > Morph", 0.4 }, { "Env Attack", 0.2 }, { "Env Source", source } };
+        values.insert (values.end(), more.begin(), more.end());
+        a.key = nullptr;
+        a.setup (values);
+        a.key = key;
+        return a.run (sound, block);
+    };
+    const Stereo plain = play (0.0, nullptr, in, 128);
+    CHECK (same (play (0.0, &beat, in, 128), plain));   // Input: whatever the sidechain plays
+    // Keyed by the input itself: the same follower (its loop is another one, so a compiler may round it another way).
+    const auto apart = [] (const Stereo& a, const Stereo& b) {
+        double most = 0.0;
+        for (size_t i = 0; i < a.l.size(); ++i)
+            most = std::max ({ most, (double) std::fabs (a.l[i] - b.l[i]), (double) std::fabs (a.r[i] - b.r[i]) });
+        return most;
+    };
+    CHECK (apart (play (1.0, &in, in, 128), plain) < 1e-5);
+    CHECK (apart (play (1.0, &in, in, 128, { { "Drive", 9.0 } }), play (0.0, nullptr, in, 128, { { "Drive", 9.0 } })) < 1e-5);
+    const Stereo keyed = play (1.0, &beat, in, 128), unkeyed = play (1.0, &quiet, in, 128);
+    CHECK (! same (keyed, plain) && ! same (keyed, unkeyed));
+    CHECK (same (play (1.0, nullptr, in, 128), unkeyed)); // no port given: a silent key
+    for (uint32_t block : { 1u, 7u, 64u, 480u, 4096u })
+        CHECK (same (play (1.0, &beat, in, block), keyed));
+    Stereo leftOnly = beat;
+    std::fill (leftOnly.r.begin(), leftOnly.r.end(), 0.0f);
+    CHECK (! same (play (1.0, &leftOnly, in, 128), unkeyed)); // the louder side, as the input's
+    // Ports of other shapes, a second at a time: one channel keys both sides and nothing past it is read, one with no
+    // buffers is silence, and a key in the input's own buffers, played in place, is heard before the output is written.
+    {
+        const auto shaped = [&] (int shape, bool inPlace, const Stereo& sound, const Stereo& key) {
+            Instance a;
+            a.setup ({ { "Freq", 0.2 }, { "Env > Freq", 0.7 }, { "Env > Morph", 0.4 }, { "Env Attack", 0.2 }, { "Env Source", 1.0 } });
+            Stereo buffers = sound, other = sound;
+            for (size_t at = 0; at < sound.l.size(); at += 100)
+            {
+                const uint32_t n = (uint32_t) std::min<size_t> (100, sound.l.size() - at);
+                float* ins[2] = { buffers.l.data() + at, buffers.r.data() + at };
+                float* outs[2] = { inPlace ? ins[0] : other.l.data() + at, inPlace ? ins[1] : other.r.data() + at };
+                float* keys[2] = { const_cast<float*> (key.l.data()) + at, const_cast<float*> (key.r.data()) + at };
+                clap_audio_buffer inputs[2] {}, output {};
+                inputs[0].data32 = ins, inputs[0].channel_count = 2, output.data32 = outs, output.channel_count = 2;
+                inputs[1].data32 = shape == 0 ? nullptr : shape == 3 ? ins : keys; // 0 none, 1 mono, 2 stereo, 3 the input's own
+                inputs[1].channel_count = shape == 1 ? 1 : 2;
+                Events e;
+                OutEvents ignored;
+                clap_process p {};
+                p.steady_time = -1, p.frames_count = n, p.audio_inputs = inputs, p.audio_inputs_count = 2;
+                p.audio_outputs = &output, p.audio_outputs_count = 1, p.in_events = &e.in, p.out_events = &ignored.out;
+                CHECK (a.plugin->process (a.plugin, &p) != CLAP_PROCESS_ERROR);
+            }
+            return inPlace ? buffers : other;
+        };
+        CHECK (same (shaped (0, false, in, beat), shaped (2, false, in, quiet)));
+        const Stereo both { beat.l, beat.l }, besideNoise { beat.l, in.r };
+        CHECK (same (shaped (1, false, in, besideNoise), shaped (2, false, in, both)) && ! same (shaped (2, false, in, besideNoise), shaped (2, false, in, both)));
+        CHECK (same (shaped (3, true, in, beat), shaped (3, false, in, beat)) && same (shaped (2, true, in, beat), shaped (2, false, in, beat)));
+        // A key gone bad for a block: nothing of it is heard but silence, and the hits after it are as with none.
+        Stereo bad = beat, gap = beat;
+        for (size_t i = 6000; i < 6100; ++i)
+            bad.l[i] = i % 2 ? std::nanf ("") : INFINITY, gap.l[i] = bad.r[i] = gap.r[i] = 0.0f;
+        const Stereo spoiled = shaped (2, false, in, bad), clean = shaped (2, false, in, gap);
+        CHECK (std::all_of (spoiled.l.begin(), spoiled.l.end(), [] (float x) { return std::isfinite (x); }));
+        float after = 0.0f;
+        for (size_t i = 24000; i < in.l.size(); ++i)
+            after = std::max ({ after, std::fabs (spoiled.l[i] - clean.l[i]), std::fabs (spoiled.r[i] - clean.r[i]) });
+        CHECK (after < 1e-3f);
+    }
+    // A project keeps it; one at Input is saved as before there was a sidechain.
+    {
+        Instance a, b;
+        Memory was, now;
+        CHECK (a.state->save (a.plugin, &was.out));
+        a.setup ({ { "Env Source", 1.0 } });
+        CHECK (a.state->save (a.plugin, &now.out) && now.bytes.size() == was.bytes.size() + 8);
+        CHECK (b.state->load (b.plugin, &now.in) && b.value ("Env Source") == 1.0);
+        CHECK (b.state->load (b.plugin, &was.in) && b.value ("Env Source") == 0.0);
+    }
+    // The hits step a sequence under a silent input, and the plug-in asks to be run on: a host sleeps an effect by its
+    // own input. With the input as the source it lets itself be put to sleep.
+    for (const double source : { 0.0, 1.0 })
+    {
+        Instance a;
+        a.setup ({ { "Sequence", 1 }, { "Inc Clock", 0 }, { "Env Trigger", 1 }, { "Trig Level", -20.0 }, { "Env Attack", 0.1 }, { "Env Release", 0.2 },
+                   { "Env Source", source } });
+        a.key = &quiet;
+        a.run (quiet, 128);
+        const int asked = processes;
+        a.run (quiet, 128);
+        CHECK ((processes > asked) == (source == 1.0));
+        a.key = &beat;
+        a.run (quiet, 128);
+        a.key = &quiet;
+        // Where the sequence stands now, by its sound: a twin that is stepped by hand says how many hits it took.
+        const Stereo here = a.run (in, 128);
+        int steps = -1;
+        for (int taken = 0; taken <= 4 && steps < 0; ++taken)
+        {
+            Instance twin;
+            twin.setup ({ { "Sequence", 1 }, { "Inc Clock", 0 }, { "Env Trigger", 1 }, { "Trig Level", -20.0 }, { "Env Attack", 0.1 }, { "Env Release", 0.2 },
+                          { "Env Source", 1.0 } });
+            for (int i = 0; i < taken; ++i)
+                twin.setup ({ { "Inc", 1.0 } }, 0.1), twin.setup ({ { "Inc", 0.0 } }, 0.1);
+            twin.setup ({}, 2.0);
+            twin.key = &quiet;
+            const Stereo there = twin.run (in, 128);
+            double off = 0.0;
+            for (size_t i = 24000; i < in.l.size(); ++i) off = std::max (off, (double) std::fabs (here.l[i] - there.l[i]));
+            if (off < 1e-4) steps = taken;
+        }
+        CHECK (steps == (source == 1.0 ? 4 : 1)); // the hits, or the input's own start: the noise it is read by
+    }
+#endif
+}
 
 // A block that runs while a state loads, between two of the main thread's steps (as the audio thread may), hears the
 // whole load, settled, or none of it: that block and every one after it are the same, to the bit, as with the load
@@ -1155,7 +1305,9 @@ struct SongAt
 };
 // `in` through `a` in 128-frame blocks, the song as `song` tells it at each block's first frame; with `gate` (the
 // host `a` was made with), through the idle gate, `skipped` counting the blocks it slept.
-Stereo hosted (Instance& a, const Stereo& in, const std::function<SongAt (uint64_t)>& song, GatedHost* gate, int* skipped = nullptr)
+// `a.key` is the sidechain (its silence or not says nothing to the gate, as in hdslaveOS); `changes` wake it, as a knob does.
+Stereo hosted (Instance& a, const Stereo& in, const std::function<SongAt (uint64_t)>& song, GatedHost* gate, int* skipped = nullptr,
+               const std::vector<Change>& changes = {})
 {
     const size_t frames = in.l.size();
     Stereo o { std::vector<float> (frames, 0.0f), std::vector<float> (frames, 0.0f) };
@@ -1191,7 +1343,8 @@ Stereo hosted (Instance& a, const Stereo& in, const std::function<SongAt (uint64
         }
         if (gate != nullptr)
         {
-            const bool waking = gate->asked || loud (ins[0], ins[1], n) || (changed && gate->transportWakes);
+            const bool turned = std::any_of (changes.begin(), changes.end(), [&] (const Change& c) { return c.frame >= at && c.frame < at + n; });
+            const bool waking = gate->asked || turned || loud (ins[0], ins[1], n) || (changed && gate->transportWakes);
             if (waking)
                 quiet = 0;
             if (! waking && quiet >= needed)
@@ -1216,15 +1369,22 @@ Stereo hosted (Instance& a, const Stereo& in, const std::function<SongAt (uint64
             tr.loop_end_beats = (clap_beattime) std::llround (now.loopEnd * (double) CLAP_BEATTIME_FACTOR);
         }
         Events e;
-        clap_audio_buffer input {}, output {};
-        input.data32 = ins, input.channel_count = 2;
+        for (const auto& c : changes)
+            if (c.frame >= at && c.frame < at + n)
+                e.param ((uint32_t) (c.frame - at), c.id, c.value);
+        clap_audio_buffer inputs[2] {}, output {};
+        inputs[0].data32 = ins, inputs[0].channel_count = 2;
+        float* keys[2] = {};
+        if (a.key != nullptr)
+            keys[0] = const_cast<float*> (a.key->l.data()) + at, keys[1] = const_cast<float*> (a.key->r.data()) + at;
+        inputs[1].data32 = keys, inputs[1].channel_count = 2;
         output.data32 = outs, output.channel_count = 2;
         clap_process p {};
         p.steady_time = (int64_t) steady;
         p.frames_count = n;
         p.transport = &tr;
-        p.audio_inputs = &input;
-        p.audio_inputs_count = 1;
+        p.audio_inputs = inputs;
+        p.audio_inputs_count = a.key != nullptr ? 2 : 1;
         p.audio_outputs = &output;
         p.audio_outputs_count = 1;
         p.in_events = &e.in;
@@ -1277,6 +1437,40 @@ void testIdleGate()
     };
     auto beatsFrom = [&] (double beats, size_t since, uint64_t at, double bpm = 120.0) { return beats + (double) (at - since) * bpm / 60.0 / rate; };
     auto s = [&] (double seconds) { return (uint64_t) (seconds * (double) second); };
+
+    // Keyed, with nothing using the envelope: the effect sleeps through its input's rest whatever the key plays (3 s to
+    // 15 s), and what is turned up at 18 s, the key long silent, hears no more of it than run every block. The same with
+    // Env Trigger on and no sequence for it to step: it sleeps, and a sequence loaded then starts on its first step.
+    if (cortex::hasSidechain)
+    {
+        const Stereo in = silenceFrom (loop (rate, 22.0), second, 18 * second + 2400), key = silenceFrom (whiteNoise (22 * second, 0.9f, 21), 15 * second, 22 * second);
+        struct Case { const char* what; std::vector<std::pair<std::string, double>> patch; const char* turned; double to; };
+        for (const Case& c : { Case { "keyed, Env > Freq turned up after a rest", { { "Freq", 0.2 } }, "Env > Freq", 0.8 },
+                               Case { "keyed, Env Trigger turned on after a rest", { { "Sequence", 1 }, { "Inc Clock", 0 }, { "Trig Level", -30.0 } }, "Env Trigger", 1.0 },
+                               Case { "keyed, a sequence loaded after a rest", { { "Env Trigger", 1 }, { "Inc Clock", 0 }, { "Trig Level", -30.0 } }, "Sequence", 1.0 } })
+            for (const bool countsSleep : { true, false })
+            {
+                Instance through;
+                GatedHost gate;
+                gate.countsSleep = countsSleep;
+                Instance gated (rate, 4096, &gate.host);
+                int skipped = 0;
+                Stereo out[2];
+                for (Instance* a : { &through, &gated })
+                {
+                    auto patch = c.patch;
+                    patch.push_back ({ "Env Source", 1.0 });
+                    a->setup (patch);
+                    a->key = &key;
+                    out[a == &gated] = hosted (*a, in, [] (uint64_t) -> SongAt { return { false, 0.0 }; }, a == &gated ? &gate : nullptr, &skipped,
+                                              { { s (18.0), a->id (c.turned), c.to } });
+                }
+                const float apart = maxDifference (out[0], out[1], 0);
+                if (apart != 0.0f || skipped == 0)
+                    std::printf ("  %s: %g apart from it run every block (%d blocks asleep)\n", c.what, (double) apart, skipped);
+                CHECK (apart == 0.0f && skipped > 0);
+            }
+    }
 
     // Vowel Walk (a sequence on 1/8 clocks, reset every 2 bars) on a phrase with a rest from 2 s to 16 s, compared from
     // the first sample of the resumed phrase.
@@ -1580,6 +1774,43 @@ void demos (const std::string& folder)
 // (filters), Push (views) and Minus / Plus (groups), edits, copies and
 // restores filters, programs a sequence, fires the sequencer's triggers, names K1-K3, and tells the host what it
 // changed. Its pictures go to OUT_FOLDER/screen-*.png.
+// SEQ: ERASE deletes the step in hand, from the list or while it is being chosen. Past the last step it does nothing but
+// stays the page's, or the host would take one tap too many for its own ERASE: the plug-in out of its chain. On other
+// pages it is the host's.
+void testPageKeys()
+{
+    { Instance without; CHECK (pageKeys == 0); }
+    mpcHost = true;
+    {
+        Instance a;
+        const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, SAMPLE_SCREEN_CLAP));
+        CHECK (screen != nullptr && screen == a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+        const auto in = [&] (uint32_t kind, int value) { const melodee_screen_input_t e { kind, value, 0 }; return screen->input (a.plugin, &e); };
+        std::vector<uint32_t> pixels (MELODEE_SCREEN_WIDTH * MELODEE_SCREEN_PAGE_HEIGHT, 0);
+        melodee_screen_frame_t frame {};
+        frame.pixels = pixels.data(), frame.redraw_all = 1;
+        frame.width = frame.stride = MELODEE_SCREEN_WIDTH, frame.height = MELODEE_SCREEN_PAGE_HEIGHT;
+        a.setup ({ { "Filter", 9 }, { "Sequence", 12 } }, 0.01); // an empty sequence
+        CHECK (screen->draw (a.plugin, &frame) && pageKeys == 0);
+        CHECK (in (SAMPLE_SCREEN_STEP, 1) && in (SAMPLE_SCREEN_STEP, 1) && pageKeys == SAMPLE_SCREEN_KEY_ERASE); // SEQ, on Add Step
+        CHECK (in (SAMPLE_SCREEN_PUSH, 0) && in (SAMPLE_SCREEN_PUSH, 0) && in (SAMPLE_SCREEN_PUSH, 0)); // three steps
+        const auto picture = [&] { CHECK (screen->draw (a.plugin, &frame)); return pixels; };
+        CHECK (in (SAMPLE_SCREEN_WHEEL, -1) && pageKeys == SAMPLE_SCREEN_KEY_ERASE);
+        const auto three = picture();
+        CHECK (in (SAMPLE_SCREEN_ERASE, 0) && pageKeys == SAMPLE_SCREEN_KEY_ERASE && picture() != three); // the last one: the cursor on Add Step
+        CHECK (in (SAMPLE_SCREEN_WHEEL, -2) && in (SAMPLE_SCREEN_PUSH, 0) && pageKeys == SAMPLE_SCREEN_KEY_ERASE); // choosing step 1
+        CHECK (in (SAMPLE_SCREEN_ERASE, 0) && in (SAMPLE_SCREEN_ERASE, 0));
+        const auto empty = picture();
+        for (int more = 0; more < 3; ++more) in (SAMPLE_SCREEN_ERASE, 0);
+        CHECK (pageKeys == SAMPLE_SCREEN_KEY_ERASE && picture() == empty);
+        CHECK (! in (SAMPLE_SCREEN_MUTE, 0));
+        a.setup ({ { "Sequence", 1 } }, 0.01);
+        CHECK (in (SAMPLE_SCREEN_WHEEL, 1) && pageKeys == SAMPLE_SCREEN_KEY_ERASE);
+        CHECK (in (SAMPLE_SCREEN_STEP, 1) && pageKeys == 0 && ! in (SAMPLE_SCREEN_ERASE, 0));
+    }
+    mpcHost = false, pageKeys = 0;
+}
+
 void testScreen (const std::string& folder)
 {
     Instance a;
@@ -2141,12 +2372,13 @@ void testSixteenScreenV2AndRemoteControls ()
     if (remote == nullptr || v2 == nullptr || v1 == nullptr || timer == nullptr)
         return;
 
-    CHECK (remote->count (a.plugin) == 12);
     clap_remote_controls_page_t page {};
-    CHECK (! remote->get (a.plugin, 12, &page));
-    const char* expectedNames[12] = { "CUBE", "FILTER 1/3", "FILTER 2/3", "FILTER 3/3", "SEQ", "TRIG 1/2",
-                                      "TRIG 2/2", "KNOBS", "LFO 1/2", "LFO 2/2", "ENV", "OUT" };
-    for (uint32_t i = 0; i < 12; ++i)
+    const std::vector<const char*> expectedNames = cortex::hasSidechain // Env Source, ENV's seventh row, has a page of its own
+        ? std::vector<const char*> { "CUBE", "FILTER 1/3", "FILTER 2/3", "FILTER 3/3", "SEQ", "TRIG 1/2", "TRIG 2/2", "KNOBS", "LFO 1/2", "LFO 2/2", "ENV 1/2", "ENV 2/2", "OUT" }
+        : std::vector<const char*> { "CUBE", "FILTER 1/3", "FILTER 2/3", "FILTER 3/3", "SEQ", "TRIG 1/2", "TRIG 2/2", "KNOBS", "LFO 1/2", "LFO 2/2", "ENV", "OUT" };
+    const uint32_t pageCount = (uint32_t) expectedNames.size();
+    CHECK (remote->count (a.plugin) == pageCount && ! remote->get (a.plugin, pageCount, &page));
+    for (uint32_t i = 0; i < pageCount; ++i)
     {
         std::memset (&page, 0, sizeof (page));
         CHECK (remote->get (a.plugin, i, &page));
@@ -2155,7 +2387,8 @@ void testSixteenScreenV2AndRemoteControls ()
         CHECK (page.param_ids[6] == CLAP_INVALID_ID && page.param_ids[7] == CLAP_INVALID_ID);
     }
     CHECK (remote->get (a.plugin, 0, &page) && page.param_ids[0] == a.id ("Morph") && page.param_ids[5] == a.id ("Glide"));
-    CHECK (remote->get (a.plugin, 11, &page) && page.param_ids[0] == a.id ("Drive") && page.param_ids[3] == a.id ("Spread")
+    CHECK (! cortex::hasSidechain || (remote->get (a.plugin, 11, &page) && page.param_ids[0] == a.id ("Env Source") && page.param_ids[1] == CLAP_INVALID_ID));
+    CHECK (remote->get (a.plugin, pageCount - 1, &page) && page.param_ids[0] == a.id ("Drive") && page.param_ids[3] == a.id ("Spread")
            && page.param_ids[4] == CLAP_INVALID_ID);
 
     uint16_t prefW = 0, prefH = 0;
@@ -2225,6 +2458,14 @@ void testSixteenScreenV2AndRemoteControls ()
         v2->selector_turn (a.plugin, 1);
     CHECK (suggestedPages.back() == 2);
 
+    // ENV, and down to its seventh row (Env Source), where there is one: the encoders follow to its own page.
+    CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 218 + 6 * 70 + 30, 24));
+    v2->touch (a.plugin, SIXTEEN_TOUCH_UP, 218 + 6 * 70 + 30, 24);
+    CHECK (suggestedPages.back() == 10);
+    for (int k = 0; k < 6; ++k)
+        v2->selector_turn (a.plugin, 1);
+    CHECK (suggestedPages.back() == (cortex::hasSidechain ? 11u : 10u));
+
     // Back to CUBE (page 0).
     CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 218 + 30, 24));
     v2->touch (a.plugin, SIXTEEN_TOUCH_UP, 218 + 30, 24);
@@ -2268,15 +2509,15 @@ void testSixteenScreenV2AndRemoteControls ()
     CHECK (morphBeg == 1 && morphEnd == 1 && morphVal >= 1);
     CHECK (freqBeg == 1 && freqEnd == 1 && freqVal >= 1);
 
-    // Reopening syncs the host's encoder strip to a remembered non-zero tab (OUT = page 11),
+    // Reopening syncs the host's encoder strip to a remembered non-zero tab (OUT, the last page),
     // and selector edits emit paired parameter gestures.
     v2->on_open (a.plugin, prefW, prefH);
-    CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 218 + 7 * 70 + 30, 24)); // OUT (page 11)
+    CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 218 + 7 * 70 + 30, 24)); // OUT
     v2->touch (a.plugin, SIXTEEN_TOUCH_UP, 218 + 7 * 70 + 30, 24);
     v2->on_close (a.plugin);
     suggestedPages.clear();
     v2->on_open (a.plugin, prefW, prefH);
-    CHECK (suggestedPages.size() == 1 && suggestedPages.back() == 11);
+    CHECK (suggestedPages.size() == 1 && suggestedPages.back() == pageCount - 1);
     v2->on_close (a.plugin);
 }
 
@@ -2610,6 +2851,7 @@ int main (int argc, char** argv)
     const std::string folder = argv[2];
     testDescription();
     testParameters();
+    testSidechain();
     testState();
     testPresets();
     testResponse();
@@ -2623,6 +2865,7 @@ int main (int argc, char** argv)
     testLatencyTailAndSleep();
     demos (folder);
     testScreen (folder);
+    testPageKeys();
     testFxStrip (folder);
     testSixteenScreen (folder);
     testSixteenPresetCaption();

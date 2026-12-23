@@ -20,6 +20,7 @@
 #include "engine.h"
 #include "filters.h"
 #include "morph.h"
+#include "mpc_host.h"
 #include "params.h"
 #include "ui/page.h"
 #include "ui/wordmark.h"
@@ -162,7 +163,7 @@ public:
             filterFields[i] = filterRows[i];
         groupList[0] = { "CUBE", nullptr, 0 }, groupList[1] = { "FILTER", filterFields, filterCount }, groupList[2] = { "SEQ", nullptr, 0 };
         groupList[3] = { "TRIG", trig, 9 }, groupList[4] = { "KNOBS", knobsRows, 5 }, groupList[5] = { "LFO", lfo, 7 };
-        groupList[6] = { "ENV", envelope, 6 }, groupList[7] = { "OUT", out, 4 };
+        groupList[6] = { "ENV", envelope, hasSidechain ? 7 : 6 }, groupList[7] = { "OUT", out, 4 };
     }
 
     // Direct group and row selection on the SP-16 touchscreen uses the same cursor as the selector.
@@ -174,6 +175,14 @@ public:
     }
 
     const char* groupName (int i) const { return groupAt(i).name; }
+
+    // The printed keys the page has a use for now: ERASE, while a sequence is shown. Also past its last step, where it
+    // does nothing: given back there, one tap more than there are steps would take the plug-in out of its chain.
+    uint32_t takes() const
+    {
+        const int q = current == seqGroup && ! inFxChain ? sequenceNow() : 0; // the strip among the effects has no keys
+        return q != 0 ? (uint32_t) SAMPLE_SCREEN_KEY_ERASE : 0u;
+    }
 
     void sixKnobs (uint32_t ids[6]) const
     {
@@ -195,8 +204,9 @@ public:
         }
     }
 
-    // Standard clap.remote-controls pages (SPEC 6.2): 12 six-encoder pages mirroring sixKnobs across all 8 tabs.
-    static constexpr uint32_t remotePageCount = 12;
+    // Standard clap.remote-controls pages (SPEC 6.2): six-encoder pages mirroring sixKnobs across all 8 tabs. ENV has a
+    // second one where there is a sidechain (its seventh row, Env Source).
+    static constexpr uint32_t envPages = hasSidechain ? 2 : 1, remotePageCount = 11 + envPages;
 
     static bool remotePageInfo (uint32_t index, uint32_t ids[6], const char*& name)
     {
@@ -212,6 +222,14 @@ public:
                     ids[i] = id;
             }
         };
+        if (index > 10) // ENV's second page, then OUT
+        {
+            if (index == 10 + envPages)
+                fillFields (out, 4, 0), name = "OUT";
+            else
+                fillFields (envelope, 7, 6), name = "ENV 2/2";
+            return true;
+        }
         switch (index)
         {
             case 0:
@@ -236,8 +254,7 @@ public:
             case 7: fillFields (knobsRows, 5, 0); name = "KNOBS"; return true;
             case 8: fillFields (lfo, 7, 0); name = "LFO 1/2"; return true;
             case 9: fillFields (lfo, 7, 6); name = "LFO 2/2"; return true;
-            case 10: fillFields (envelope, 6, 0); name = "ENV"; return true;
-            case 11: fillFields (out, 4, 0); name = "OUT"; return true;
+            case 10: fillFields (envelope, 6, 0); name = hasSidechain ? "ENV 1/2" : "ENV"; return true;
             default: return false;
         }
     }
@@ -252,8 +269,8 @@ public:
             case 3: return 5u + (uint32_t) std::min (cursor[3] / 6, 1); // TRIG 1/2..2/2
             case 4: return 7; // KNOBS
             case 5: return 8u + (uint32_t) std::min (cursor[5] / 6, 1); // LFO 1/2..2/2
-            case 6: return 10; // ENV
-            case 7: return 11; // OUT
+            case 6: return 10u + (uint32_t) std::min (cursor[6] / 6, (int) envPages - 1); // ENV, or ENV 1/2..2/2
+            case 7: return 10u + envPages; // OUT
             default: return 0;
         }
     }
@@ -1121,6 +1138,14 @@ private:
             return key != hdui::Key::nudge;
         const int length = store.length (q), rows = length + 2;
         seqCursor = std::clamp (seqCursor, 0, rows - 1);
+        if (key == hdui::Key::erase) // the step in hand goes, as DELETE STEP does it
+        {
+            if (seqCursor >= length) return false;
+            store.deleteStep (q, seqCursor);
+            seqCursor = std::min (seqCursor, store.length (q));
+            editingStep = seqRestoreArmed = false;
+            return true;
+        }
         if (editingStep)
         {
             if (key == hdui::Key::wheel)
@@ -1302,6 +1327,7 @@ private:
     static constexpr hdui::Field envelope[] = {
         { ParamId::envGain, "ENV GAIN" }, { ParamId::envAttack, "ATTACK" }, { ParamId::envRelease, "RELEASE" },
         { ParamId::envMorph, "ENV>MORPH" }, { ParamId::envFreq, "ENV>FREQ" }, { ParamId::envTransform, "ENV>XFORM" },
+        { ParamId::envSource, "SOURCE" }, // the last: the SP-16 build leaves it out (hasSidechain)
     };
     static constexpr hdui::Field out[] = {
         { ParamId::drive, "DRIVE" }, { ParamId::mix, "MIX" }, { ParamId::output, "OUTPUT" }, { ParamId::spread, "SPREAD" },
