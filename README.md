@@ -701,7 +701,8 @@ tools/artifacts.sh  # what the 8-frame control steps add to a tone under a movin
   for, woken by an input or the page opening, the graphs
   follow the sound and the knobs, drawing a new frame every 40 ms of playback, its controls set the values the host hears, the wheel
   loading filters, an edit kept in its filter, Copy and Restore, a step edited on SEQ, Inc pressed on TRIG asking
-  for the sound to run, MORPH view catching up by itself while the sound sleeps). It writes the presets through a test loop to
+  for the sound to run, MORPH view catching up by itself while the sound sleeps; a page edit and the host's own value
+  for one parameter in one block or flush, the host's played and the page's never told). It writes the presets through a test loop to
   `build/demo-*.wav` (`demo-dry.wav` is the loop itself, `demo-every-cube.wav` sweeps each cube in turn) and the page
   to `build/screen-*.png`.
 - `tests/fingerprint.cpp` renders 170 fixed scenarios (each preset, each of the first sixteen cubes at three points,

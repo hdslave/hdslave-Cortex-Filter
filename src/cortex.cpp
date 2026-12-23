@@ -159,17 +159,57 @@ void askToReport (Plugin& p)
         p.hostParams->request_flush (p.host);
 }
 
-void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
+// The rows the host sets in a call's events.
+uint64_t hostRows (const clap_input_events* in)
 {
+    static_assert (paramCount <= 64);
+    uint64_t rows = 0;
+    for (uint32_t i = 0, count = in != nullptr ? in->size (in) : 0; i < count; ++i)
+    {
+        const auto* e = in->get (in, i);
+        if (e->space_id != CLAP_CORE_EVENT_SPACE_ID || e->type != CLAP_EVENT_PARAM_VALUE)
+            continue;
+        const int index = paramIndex (reinterpret_cast<const clap_event_param_value*> (e)->param_id);
+        if (index >= 0)
+            rows |= 1ull << index;
+    }
+    return rows;
+}
+
+// The queued page values up to `tail` that the host sets itself in `in`: never told (the gestures around them still are).
+void yieldQueued (Plugin& p, const clap_input_events* in, uint32_t tail)
+{
+    uint32_t head = p.screenQueueHead.load (std::memory_order_relaxed);
+    const uint64_t rows = head != tail ? hostRows (in) : 0;
+    for (; rows != 0 && head != tail; ++head)
+    {
+        auto& ev = p.screenQueue[head & Plugin::screenQueueMask];
+        const int index = ev.kind == Plugin::ScreenEvKind::ParamValue ? paramIndex (ev.paramId) : -1;
+        if (index >= 0 && (rows >> index & 1u) != 0)
+            ev.paramId = hdui::noParam;
+    }
+}
+
+// `in`: the host's events that this call has still to apply. A value the host sets there is newer than the page's for the
+// same parameter, which is not told: the host would take it for its own while the filter plays the host's. (A page edit
+// made after the rows are taken waits for the next call.)
+void tellHost (Plugin& p, const clap_output_events* out, uint32_t time, const clap_input_events* in = nullptr)
+{
+    const uint32_t tail = p.screenQueueTail.load (std::memory_order_acquire);
+    yieldQueued (p, in, tail);
     if (out == nullptr)
         return;
     uint32_t head = p.screenQueueHead.load (std::memory_order_relaxed);
-    const uint32_t tail = p.screenQueueTail.load (std::memory_order_acquire);
     bool refused = false;
     while (head != tail)
     {
         const auto& ev = p.screenQueue[head & Plugin::screenQueueMask];
         bool ok = true;
+        if (ev.kind == Plugin::ScreenEvKind::ParamValue && ev.paramId == hdui::noParam)
+        {
+            ++head;
+            continue;
+        }
         if (ev.kind == Plugin::ScreenEvKind::ParamValue)
         {
             clap_event_param_value e {};
@@ -203,6 +243,7 @@ void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
         return;
     }
     uint64_t rows = p.outgoing.exchange (0, std::memory_order_acquire);
+    rows &= ~hostRows (in);
     for (uint32_t i = 0; rows != 0; ++i, rows >>= 1)
     {
         if ((rows & 1u) == 0)
@@ -347,6 +388,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
     if (plugin == nullptr)
         return;
     auto& p = of (plugin);
+    yieldQueued (p, in, p.screenQueueTail.load (std::memory_order_acquire));
     const uint32_t count = in != nullptr ? in->size (in) : 0;
     bool changed = false;
     for (uint32_t i = 0; i < count; ++i)
@@ -1006,9 +1048,8 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     p.askedRun = false;
 
     uint32_t next = 0;
-    // Pending page reports go out before this block's own host values, so a stale panel value can never be
-    // told after (and win over) the host's newer same-block value for that parameter.
-    tellHost (p, process->out_events, 0);
+    // Pending page reports go out before this block's own host values, but for the parameters the host sets here.
+    tellHost (p, process->out_events, 0, in);
     for (; next < count && in->get (in, next)->time == 0; ++next)
         handle (p, in->get (in, next));
     if (p.commands.waiting())

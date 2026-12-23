@@ -29,6 +29,7 @@
 #include <functional>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2521,6 +2522,105 @@ void testSixteenScreenV2AndRemoteControls ()
     v2->on_close (a.plugin);
 }
 
+// A page edit and the host's own value (a knob, automation) for the same parameter, in one block and in one flush: the
+// host's is the newer, so the filter plays it and the host never hears the page's after or beside it. Every control the
+// MPC page turns, found by walking its groups and rows; then the SP-16 page's drag, whose gesture still goes, in a pair.
+void testPageAndHost()
+{
+    const Stereo quiet { std::vector<float> (128, 0.0f), std::vector<float> (128, 0.0f) };
+    auto last = [] (const OutEvents& out, clap_id id, double otherwise) {
+        for (const auto& v : out.values)
+            if (v.first == id)
+                otherwise = v.second;
+        return otherwise;
+    };
+    for (const bool viaFlush : { false, true })
+    {
+        std::set<clap_id> seen;
+        for (int group = 0; group < 9; ++group)
+            for (int row = 0; row < 12; ++row)
+            {
+                Instance a;
+                const auto* screen = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+                CHECK (screen != nullptr);
+                if (screen == nullptr)
+                    return;
+                auto in = [&] (uint32_t kind, int value) { melodee_screen_input_t e { kind, value, false }; screen->input (a.plugin, &e); };
+                auto all = [&] {
+                    std::map<clap_id, double> now;
+                    for (const auto& [name, id] : a.ids)
+                        a.params->get_value (a.plugin, id, &now[id]);
+                    return now;
+                };
+                for (int k = 0; k < group; ++k)
+                    in (MELODEE_SCREEN_STEP, 1);
+                for (int k = 0; k < row; ++k)
+                    in (MELODEE_SCREEN_WHEEL, 1);
+                in (MELODEE_SCREEN_PUSH, 0);
+                a.run (quiet, 128);
+                const auto before = all();
+                in (MELODEE_SCREEN_WHEEL, 1);
+                clap_id moved = CLAP_INVALID_ID;
+                for (const auto& [id, v] : all())
+                    if (v != before.at (id) && (moved == CLAP_INVALID_ID || id == a.id ("Filter"))) // Filter brings its fields along
+                        moved = id;
+                if (moved == CLAP_INVALID_ID || ! seen.insert (moved).second)
+                    continue;
+                clap_param_info info {};
+                for (uint32_t i = 0; i < a.params->count (a.plugin); ++i)
+                    if (a.params->get_info (a.plugin, i, &info) && info.id == moved)
+                        break;
+                const double hosts = all()[moved] == info.min_value ? info.max_value : info.min_value;
+                OutEvents out;
+                Events host;
+                host.param (0, moved, hosts);
+                if (viaFlush)
+                    a.params->flush (a.plugin, &host.in, &out.out);
+                else
+                    a.run (quiet, 128, { { 0, moved, hosts } }, 2, &out);
+                a.run (quiet, 128, {}, 2, &out);
+                const double now = all()[moved];
+                CHECK (now == hosts);
+                CHECK (last (out, moved, hosts) == now); // told nothing: the host keeps its own
+            }
+        CHECK (seen.size() > 25);
+    }
+
+    // The SP-16 page: a drag of Morph's card, queued, and the host's Morph (and, the third time, its Freq, which takes
+    // nothing from the drag's Morph).
+    for (int how = 0; how < 3; ++how)
+    {
+        Instance a;
+        const auto* v2 = static_cast<const sixteen_plugin_screen_t*> (a.plugin->get_extension (a.plugin, SIXTEEN_EXT_SCREEN));
+        CHECK (v2 != nullptr);
+        if (v2 == nullptr)
+            return;
+        v2->on_open (a.plugin, SIXTEEN_SCREEN_DEFAULT_WIDTH, SIXTEEN_SCREEN_DEFAULT_HEIGHT);
+        CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_DOWN, 520, 70));
+        CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_MOVE, 520, 40));
+        CHECK (v2->touch (a.plugin, SIXTEEN_TOUCH_UP, 520, 40));
+        const clap_id morph = a.id ("Morph"), set = how == 2 ? a.id ("Freq") : morph;
+        const double dragged = a.value ("Morph");
+        CHECK (dragged != 0.125);
+        OutEvents out;
+        Events host;
+        host.param (0, set, 0.125);
+        if (how == 1)
+            a.params->flush (a.plugin, &host.in, &out.out);
+        else
+            a.run (quiet, 128, { { 0, set, 0.125 } }, 2, &out);
+        a.run (quiet, 128, {}, 2, &out);
+        int begins = 0, ends = 0;
+        for (const auto& e : out.stream)
+            if (e.id == morph)
+                begins += e.type == CLAP_EVENT_PARAM_GESTURE_BEGIN, ends += e.type == CLAP_EVENT_PARAM_GESTURE_END;
+        CHECK (begins == 1 && ends == 1);
+        CHECK (a.value ("Morph") == (how == 2 ? dragged : 0.125));
+        CHECK (last (out, morph, how == 2 ? -1.0 : 0.125) == a.value ("Morph"));
+        v2->on_close (a.plugin);
+    }
+}
+
 // An SP-16 host that saves a plug-in's state only once it is marked dirty (freesp16 0.4.1): this one offers no
 // Melodee screen, and clap.state's mark_dirty (counted). Every other test runs on `host`, without it.
 int stateMarks = 0;
@@ -2870,6 +2970,7 @@ int main (int argc, char** argv)
     testSixteenScreen (folder);
     testSixteenPresetCaption();
     testSixteenScreenV2AndRemoteControls ();
+    testPageAndHost();
     testSixteenSaveMarks();
     testSixteenPartialPaints();
     if (argc > 3)
